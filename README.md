@@ -4,6 +4,15 @@
 
 A tiny Windows memory cleaner written in Rust with no dependencies. It frees RAM by emptying working sets and the modified and standby page lists, and lives in the system tray.
 
+## Download
+
+Get the latest from the [Releases page](https://github.com/RocGod/memreduct-rs/releases/latest):
+
+- `memreduct-rs-setup-*.exe`: installer
+- `memreduct-rs.exe`: portable, no install needed
+
+Windows may show a SmartScreen warning because the exe is unsigned. Choose **More info ¡ú Run anyway**.
+
 ## Features
 
 - Live memory usage cards with a one-click **Clean memory** button
