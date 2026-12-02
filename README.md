@@ -31,3 +31,7 @@ The executable is `target\release\memreduct-rs.exe` (about 320 KB).
 ## Icon
 
 `icon/icon.ico` is embedded as the exe and window icon. `icon/draw.py` regenerates the PNG and ICO (needs Pillow); `icon/icon.svg` is a scalable version.
+
+## License
+
+GPL-3.0, see [LICENSE](LICENSE).
