@@ -4,6 +4,8 @@
 
 A tiny Windows memory cleaner written in Rust with no dependencies. It frees RAM by emptying working sets and the modified and standby page lists, and lives in the system tray.
 
+This is a from-scratch Rust rebuild inspired by [Mem Reduct](https://github.com/henrypp/memreduct) by [Henry++](https://github.com/henrypp). Full credit to the original app and its author.
+
 ## Download
 
 Get the latest from the [Releases page](https://github.com/RocGod/memreduct-rs/releases/latest):
@@ -11,7 +13,7 @@ Get the latest from the [Releases page](https://github.com/RocGod/memreduct-rs/r
 - `memreduct-rs-setup-*.exe`: installer
 - `memreduct-rs.exe`: portable, no install needed
 
-Windows may show a SmartScreen warning because the exe is unsigned. Choose **More info ¡ú Run anyway**.
+Windows may show a SmartScreen warning because the exe is unsigned. Choose **More info â†’ Run anyway**.
 
 ## Features
 
@@ -40,6 +42,10 @@ The executable is `target\release\memreduct-rs.exe` (about 320 KB).
 ## Icon
 
 `icon/icon.ico` is embedded as the exe and window icon. `icon/draw.py` regenerates the PNG and ICO (needs Pillow); `icon/icon.svg` is a scalable version.
+
+## Credits
+
+Based on the idea and feature set of the original [Mem Reduct](https://github.com/henrypp/memreduct) by Henry++ (GPL-3.0).
 
 ## License
 
