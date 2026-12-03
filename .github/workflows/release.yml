@@ -1,0 +1,29 @@
+name: Release build
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build exe
+        run: cargo build --release
+      - name: Build installer
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          sed -i -E "s/^(AppVersion=).*/\1$V/; s/^(OutputBaseFilename=memreduct-rs-setup-).*/\1$V/" installer.iss
+          iscc installer.iss || "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" installer.iss
+          cp target/release/memreduct-rs.exe dist/memreduct-rs.exe
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/memreduct-rs-setup-*.exe dist/memreduct-rs.exe --clobber
