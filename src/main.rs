@@ -144,6 +144,11 @@ extern "system" {
 extern "system" {
     fn OpenProcessToken(p: isize, access: u32, tok: *mut isize) -> i32;
     fn LookupPrivilegeValueW(sys: *const u16, name: *const u16, luid: *mut Luid) -> i32;
+    fn RegOpenKeyExW(k: isize, sub: *const u16, opt: u32, sam: u32, out: *mut isize) -> i32;
+    fn RegSetValueExW(k: isize, name: *const u16, res: u32, ty: u32, data: *const u8, len: u32) -> i32;
+    fn RegDeleteValueW(k: isize, name: *const u16) -> i32;
+    fn RegQueryValueExW(k: isize, name: *const u16, res: *const u32, ty: *mut u32, data: *mut u8, len: *mut u32) -> i32;
+    fn RegCloseKey(k: isize) -> i32;
     fn AdjustTokenPrivileges(tok: isize, disable: i32, new: *const TokenPrivs, len: u32, prev: *mut c_void, ret: *mut u32) -> i32;
 }
 #[link(name = "ntdll")]
@@ -204,6 +209,35 @@ const CLASS: &str = "MemoryCleanerWnd";
 
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
+}
+
+// ---------- start with Windows (HKCU Run key; the registry is the source of truth) ----------
+
+fn run_key(f: impl FnOnce(isize) -> bool) -> bool {
+    unsafe {
+        let mut k = 0;
+        if RegOpenKeyExW(0x8000_0001u32 as i32 as isize, w(r"Software\Microsoft\Windows\CurrentVersion\Run").as_ptr(), 0, 3, &mut k) != 0 {
+            return false;
+        }
+        let ok = f(k);
+        RegCloseKey(k);
+        ok
+    }
+}
+
+fn autostart_on() -> bool {
+    run_key(|k| unsafe { RegQueryValueExW(k, w(CLASS).as_ptr(), null(), null_mut(), null_mut(), null_mut()) == 0 })
+}
+
+fn set_autostart(on: bool) {
+    run_key(|k| unsafe {
+        if !on {
+            return RegDeleteValueW(k, w(CLASS).as_ptr()) == 0;
+        }
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let v = w(&format!("\"{}\"", exe.display()));
+        RegSetValueExW(k, w(CLASS).as_ptr(), 0, 1, v.as_ptr() as *const u8, v.len() as u32 * 2) == 0
+    });
 }
 
 // ---------- memory + cleaning ----------
@@ -520,7 +554,7 @@ const C_MUTED: u32 = rgb(150, 150, 155);
 const C_ACCENT: u32 = rgb(90, 180, 230);
 
 // Clickable rows: (id, top, height) in 96-dpi units; all span x 12..332.
-const ITEMS: [(usize, i32, i32); 9] = [
+const ITEMS: [(usize, i32, i32); 10] = [
     (1, 262, 36),
     (2, 346, 26),
     (3, 372, 26),
@@ -530,6 +564,7 @@ const ITEMS: [(usize, i32, i32); 9] = [
     (7, 504, 26),
     (8, 530, 26),
     (9, 556, 26),
+    (10, 582, 26),
 ];
 
 fn label(id: usize) -> &'static str {
@@ -541,6 +576,7 @@ fn label(id: usize) -> &'static str {
         6 => "Clean automatically",
         7 => "Clean every",
         8 => "Allow standby lists on auto clean",
+        10 => "Start with Windows",
         _ => "Middle-click to clean",
     }
 }
@@ -553,6 +589,7 @@ fn checked(s: &Settings, id: usize) -> bool {
         5 => s.manual.low_standby,
         6 => s.auto_on,
         8 => s.auto_standby,
+        10 => autostart_on(),
         _ => s.hotkey_on,
     }
 }
@@ -702,6 +739,11 @@ fn click(id: usize, hwnd: isize) {
             const STEPS: [u32; 9] = [1, 5, 10, 15, 30, 60, 120, 360, 1440];
             s.s.interval = *STEPS.iter().find(|&&v| v > s.s.interval).unwrap_or(&1);
         }
+        10 => {
+            set_autostart(!autostart_on());
+            unsafe { InvalidateRect(hwnd, null(), 0) };
+            return;
+        }
         2..=6 | 8 | 9 => {
             let on = !checked(&s.s, id);
             let had = s.s.manual.standby || s.s.manual.low_standby || s.s.auto_standby;
@@ -732,7 +774,7 @@ fn show_main() {
             return;
         }
         let style = 0x00C0_0000 | 0x8_0000 | 0x2_0000; // caption, system menu, minimize button
-        let mut rc = Rect { l: 0, t: 0, r: d(344), b: d(590) };
+        let mut rc = Rect { l: 0, t: 0, r: d(344), b: d(616) };
         AdjustWindowRect(&mut rc, style, 0);
         let hw = CreateWindowExW(0, w(CLASS).as_ptr(), w("Memory Cleaner").as_ptr(), style, 0x8000_0000u32 as i32, 0x8000_0000u32 as i32, rc.r - rc.l, rc.b - rc.t, 0, 0, GetModuleHandleW(null()), null());
         s.main = hw;
@@ -763,8 +805,8 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wp: usize, lp: isize) -
                 }
                 0x205 => {
                     let menu = CreatePopupMenu();
-                    for (id, t) in [(101, "Show"), (102, "Clean memory"), (103, "Exit")] {
-                        AppendMenuW(menu, 0, id, w(t).as_ptr());
+                    for (id, t) in [(101, "Show"), (102, "Clean memory"), (104, "Start with Windows"), (103, "Exit")] {
+                        AppendMenuW(menu, if id == 104 && autostart_on() { 8 } else { 0 }, id, w(t).as_ptr()); // 8 = MF_CHECKED
                     }
                     let mut p = Point { x: 0, y: 0 };
                     GetCursorPos(&mut p);
@@ -777,6 +819,7 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wp: usize, lp: isize) -
                             let r = s.s.manual;
                             run_clean(r);
                         }
+                        104 => set_autostart(!autostart_on()),
                         103 => {
                             tray(2, 0);
                             PostQuitMessage(0);
