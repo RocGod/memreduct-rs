@@ -19,7 +19,7 @@ Windows may show a SmartScreen warning because the exe is unsigned. Choose **Mor
 - Choose what to clean: working sets, modified page list, standby list, low-priority standby list
 - Auto-clean on a timer (1 minute to 24 hours, default 30)
 - Middle-click to clean
-- Tray icon with Show / Clean memory / Exit
+- Tray icon with Show / Clean memory / Start with Windows / Exit
 - Dark UI; settings saved to `%APPDATA%\memreduct-rs\settings.txt`
 
 ## Requirements
