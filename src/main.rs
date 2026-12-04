@@ -135,6 +135,8 @@ extern "system" {
     fn CloseHandle(h: isize) -> i32;
     fn GetModuleHandleW(name: *const u16) -> isize;
     fn K32EmptyWorkingSet(process: isize) -> i32;
+    fn CreateMutexW(attr: *const c_void, owner: i32, name: *const u16) -> isize;
+    fn GetLastError() -> u32;
 }
 #[link(name = "psapi")]
 extern "system" {
@@ -200,6 +202,8 @@ extern "system" {
     fn GetCursorPos(p: *mut Point) -> i32;
     fn MessageBoxW(h: isize, text: *const u16, cap: *const u16, flags: u32) -> i32;
     fn RegisterWindowMessageW(s: *const u16) -> u32;
+    fn FindWindowW(class: *const u16, title: *const u16) -> isize;
+    fn PostMessageW(h: isize, m: u32, w: usize, l: isize) -> i32;
 }
 
 const VK_MBUTTON: i32 = 0x04;
@@ -906,6 +910,14 @@ fn main() {
     drop(args);
 
     unsafe {
+        // Single instance: the mutex lives until the process exits. A second copy just asks the first to show its window.
+        CreateMutexW(null(), 0, w("MemoryCleanerSingleInstance").as_ptr());
+        if GetLastError() == 183 {
+            // ERROR_ALREADY_EXISTS; 0x202 = WM_LBUTTONUP, same as a tray click
+            let other = FindWindowW(w(CLASS).as_ptr(), w("Memory Cleaner tray").as_ptr());
+            PostMessageW(other, WM_APP_TRAY, 0, 0x202);
+            return;
+        }
         SetProcessDPIAware();
         let inst = GetModuleHandleW(null());
         let class = w(CLASS);
