@@ -15,6 +15,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      - name: Install GNU toolchain (pinned by rust-toolchain.toml)
+        run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
       - name: Build exe
         run: cargo build --release
       - name: Build installer
