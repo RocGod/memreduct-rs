@@ -1,8 +1,8 @@
 <p align="center"><img src="icon/icon.png" width="128" alt="memreduct-rs icon"></p>
 
-# memreduct-rs
+# memreduct-rs: free RAM cleaner for Windows 10 & 11
 
-A tiny Windows memory cleaner written in Rust with no dependencies. It frees RAM by emptying working sets and the modified and standby page lists, and lives in the system tray.
+**memreduct-rs** is a free, tiny (about 330 KB) memory cleaner and RAM optimizer for Windows, written in Rust with no dependencies. It frees RAM by emptying working sets and the modified and standby page lists, runs from the system tray, can clean automatically on a timer, and can start with Windows.
 
 This is a from-scratch Rust rebuild inspired by [Mem Reduct](https://github.com/henrypp/memreduct) by [Henry++](https://github.com/henrypp). Full credit to the original app and its author.
 
@@ -21,6 +21,7 @@ Windows may show a SmartScreen warning because the exe is unsigned. Choose **Mor
 - Choose what to clean: working sets, modified page list, standby list, low-priority standby list
 - Auto-clean on a timer (1 minute to 24 hours, default 30)
 - Middle-click to clean
+- Start with Windows option and single-instance protection (launching it twice just shows the running window)
 - Tray icon with Show / Clean memory / Start with Windows / Exit
 - Dark UI; settings saved to `%APPDATA%\memreduct-rs\settings.txt`
 
