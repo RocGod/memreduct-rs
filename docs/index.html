@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>memreduct-rs: free RAM cleaner for Windows 10 &amp; 11</title>
+<meta name="description" content="memreduct-rs is a free, tiny (330 KB) RAM cleaner and memory optimizer for Windows 10/11, written in Rust. System tray, auto-clean, start with Windows. No dependencies.">
+<link rel="canonical" href="https://rocgod.github.io/memreduct-rs/">
+<link rel="icon" href="icon.png">
+<meta property="og:type" content="website">
+<meta property="og:title" content="memreduct-rs: free RAM cleaner for Windows 10 &amp; 11">
+<meta property="og:description" content="Free, tiny RAM cleaner and memory optimizer for Windows, written in Rust.">
+<meta property="og:url" content="https://rocgod.github.io/memreduct-rs/">
+<meta property="og:image" content="https://rocgod.github.io/memreduct-rs/icon.png">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"memreduct-rs","applicationCategory":"UtilitiesApplication","operatingSystem":"Windows 10, Windows 11","description":"Free, tiny RAM cleaner and memory optimizer for Windows, written in Rust.","downloadUrl":"https://github.com/RocGod/memreduct-rs/releases/latest","license":"https://www.gnu.org/licenses/gpl-3.0.html","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"author":{"@type":"Person","name":"Roc Wang"}}
+</script>
+<style>
+:root{color-scheme:dark}
+body{margin:0;background:#1e1e20;color:#e6e6e6;font:16px/1.6 "Segoe UI",system-ui,sans-serif}
+main{max-width:720px;margin:0 auto;padding:48px 20px}
+h1{font-size:2rem;margin:.5rem 0}
+h2{margin-top:2.2rem;color:#5ab4e6}
+a{color:#5ab4e6}
+.hero{text-align:center}
+.btn{display:inline-block;margin:6px;padding:12px 22px;border-radius:8px;background:#5ab4e6;color:#121820;font-weight:700;text-decoration:none}
+.btn.alt{background:#2c2e34;color:#e6e6e6}
+li{margin:.3rem 0}
+footer{margin-top:3rem;color:#969699;font-size:.9rem}
+</style>
+</head>
+<body>
+<main>
+<div class="hero">
+<img src="icon.png" width="112" height="112" alt="memreduct-rs icon">
+<h1>memreduct-rs</h1>
+<p>A free, tiny RAM cleaner and memory optimizer for Windows 10 &amp; 11, written in Rust.</p>
+<a class="btn" href="https://github.com/RocGod/memreduct-rs/releases/latest">Download installer</a>
+<a class="btn alt" href="https://github.com/RocGod/memreduct-rs/releases/latest">Portable exe</a>
+</div>
+
+<h2>What it does</h2>
+<p>memreduct-rs frees RAM by emptying working sets and the modified and standby page lists. It is about 330 KB, has no dependencies, and lives in the system tray.</p>
+
+<h2>Features</h2>
+<ul>
+<li>Live physical, virtual and system working set usage</li>
+<li>One-click <b>Clean memory</b> button</li>
+<li>Choose what to clean: working sets, modified list, standby list, low-priority standby list</li>
+<li>Auto-clean on a timer (1 minute to 24 hours)</li>
+<li>Middle-click to clean</li>
+<li>Start with Windows option</li>
+<li>Single instance: launching it twice just shows the running window</li>
+<li>Dark UI, tray icon with quick menu</li>
+</ul>
+
+<h2>Requirements</h2>
+<p>64-bit Windows 10 or 11 and administrator rights (the app asks via UAC, because cleaning memory lists needs them). Windows SmartScreen may warn because the exe is unsigned: choose <b>More info, then Run anyway</b>.</p>
+
+<h2>FAQ</h2>
+<p><b>Is it free?</b> Yes, open source under GPL-3.0.</p>
+<p><b>Is it related to Mem Reduct?</b> It is a from-scratch Rust rebuild inspired by <a href="https://github.com/henrypp/memreduct">Mem Reduct</a> by Henry++. Full credit to the original app and its author.</p>
+<p><b>Command line?</b> <code>memreduct-rs.exe -clean</code> cleans and exits; <code>-clean:full</code> cleans all regions.</p>
+
+<footer>
+<a href="https://github.com/RocGod/memreduct-rs">Source code on GitHub</a> · <a href="https://github.com/RocGod/memreduct-rs/releases">All releases</a>
+</footer>
+</main>
+</body>
+</html>
