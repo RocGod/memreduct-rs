@@ -6,6 +6,8 @@
 
 This is a from-scratch Rust rebuild inspired by [Mem Reduct](https://github.com/henrypp/memreduct) by [Henry++](https://github.com/henrypp). Full credit to the original app and its author.
 
+<p align="center"><img src="docs/app.png" width="346" alt="memreduct-rs main window: memory usage cards, Clean memory button and options"></p>
+
 ## Download
 
 Get the latest from the [Releases page](https://github.com/RocGod/memreduct-rs/releases/latest):
