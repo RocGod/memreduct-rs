@@ -11,7 +11,8 @@ use std::{
     mem::{size_of, zeroed},
     path::PathBuf,
     ptr::{null, null_mut},
-    time::Instant,
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
 // ---------- Win32 FFI ----------
@@ -216,8 +217,21 @@ extern "system" {
     fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
 }
 
+#[link(name = "winhttp")]
+extern "system" {
+    fn WinHttpOpen(agent: *const u16, access: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> isize;
+    fn WinHttpConnect(ses: isize, server: *const u16, port: u16, reserved: u32) -> isize;
+    fn WinHttpOpenRequest(conn: isize, verb: *const u16, path: *const u16, version: *const u16, referrer: *const u16, accept: *const *const u16, flags: u32) -> isize;
+    fn WinHttpSendRequest(req: isize, headers: *const u16, hlen: u32, optional: *const c_void, olen: u32, total: u32, ctx: usize) -> i32;
+    fn WinHttpReceiveResponse(req: isize, reserved: *const c_void) -> i32;
+    fn WinHttpQueryHeaders(req: isize, level: u32, name: *const u16, buf: *mut c_void, len: *mut u32, index: *mut u32) -> i32;
+    fn WinHttpReadData(req: isize, buf: *mut c_void, n: u32, read: *mut u32) -> i32;
+    fn WinHttpCloseHandle(h: isize) -> i32;
+}
+
 const VK_MBUTTON: i32 = 0x04;
 const WM_APP_TRAY: u32 = 0x8001;
+const WM_APP_UPDATE: u32 = 0x8002;
 const ADMIN_MSG: &str = "Required administrator privileges. Please run the program as administrator.";
 const CLASS: &str = "MemoryCleanerWnd";
 
@@ -407,13 +421,14 @@ const B_HOTKEY: usize = 17;
 const B_MID: usize = 18;
 const B_TRAYBG: usize = 19;
 const B_AUTOSTART: usize = 20; // virtual: the registry is the source of truth
-const NB: usize = 21;
+const B_AUTOUPD: usize = 21;
+const NB: usize = 22;
 const BNAMES: [&str; NB] = [
     "r_ws", "r_sfc", "r_low", "r_stb", "r_mod", "r_comb", "r_reg", "r_mfc", "a_thresh", "a_timer", "a_standby", "balloon", "sound", "log",
-    "confirm", "ontop", "minimized", "hotkey", "midclick", "traybg", "",
+    "confirm", "ontop", "minimized", "hotkey", "midclick", "traybg", "", "autoupdate",
 ];
 const BDEFAULT: [bool; NB] = [
-    true, true, true, false, false, true, true, true, false, false, false, true, true, false, true, false, false, false, true, true, false,
+    true, true, true, false, false, true, true, true, false, false, false, true, true, false, true, false, false, false, true, true, false, true,
 ];
 
 // Numbers: timer minutes, threshold %, warning %, danger %, hotkey F-key index (Ctrl+F1..F12).
@@ -501,6 +516,136 @@ fn size_text(bytes: u64) -> String {
         format!("{:.2} GB", bytes as f64 / (1u64 << 30) as f64)
     } else {
         format!("{} MB", bytes >> 20)
+    }
+}
+
+// ---------- self update (GitHub releases over WinHTTP) ----------
+
+const REPO: &str = "RocGod/memreduct-rs";
+static UPD_MSG: Mutex<String> = Mutex::new(String::new());
+static mut MUTEX: isize = 0;
+
+// GET an https URL (redirects are followed by WinHTTP). Err = HTTP status, or 0 when the request itself failed.
+fn http_get(url: &str) -> Result<Vec<u8>, u32> {
+    let (host, path) = url.strip_prefix("https://").and_then(|r| r.split_once('/')).ok_or(0u32)?;
+    let mut handles = vec![];
+    let out = unsafe {
+        (|| {
+            let ses = WinHttpOpen(w("memreduct-rs").as_ptr(), 0, null(), null(), 0);
+            handles.push(ses);
+            let con = WinHttpConnect(ses, w(host).as_ptr(), 443, 0);
+            handles.push(con);
+            let req = WinHttpOpenRequest(con, w("GET").as_ptr(), w(&format!("/{path}")).as_ptr(), null(), null(), null(), 0x80_0000); // WINHTTP_FLAG_SECURE
+            handles.push(req);
+            if req == 0 || WinHttpSendRequest(req, null(), 0, null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(req, null()) == 0 {
+                return Err(0);
+            }
+            let (mut status, mut n) = (0u32, 4u32);
+            WinHttpQueryHeaders(req, 19 | 0x2000_0000, null(), &mut status as *mut u32 as *mut c_void, &mut n, null_mut()); // STATUS_CODE | FLAG_NUMBER
+            if status != 200 {
+                return Err(status);
+            }
+            let (mut body, mut buf) = (vec![], vec![0u8; 65536]);
+            loop {
+                let mut got = 0u32;
+                if WinHttpReadData(req, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut got) == 0 {
+                    return Err(0);
+                }
+                if got == 0 {
+                    return Ok(body);
+                }
+                body.extend_from_slice(&buf[..got as usize]);
+            }
+        })()
+    };
+    for h in handles.into_iter().filter(|&h| h != 0) {
+        unsafe { WinHttpCloseHandle(h) };
+    }
+    out
+}
+
+// Every string value of `"key": "..."` in a JSON text. ponytail: not a JSON parser; fine for GitHub's release payload (no escapes in these fields).
+fn json_strs<'a>(j: &'a str, key: &str) -> Vec<&'a str> {
+    let (pat, mut rest, mut out) = (format!("\"{key}\""), j, vec![]);
+    while let Some(i) = rest.find(&pat) {
+        rest = &rest[i + pat.len()..];
+        let v = rest.trim_start().strip_prefix(':').map(str::trim_start).and_then(|t| t.strip_prefix('"'));
+        if let Some(e) = v.and_then(|t| t.find('"').map(|e| &v.unwrap()[..e])) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+fn newer(tag: &str, current: &str) -> bool {
+    let parse = |v: &str| {
+        let mut n = [0u32; 3];
+        for (i, p) in v.trim_start_matches('v').split('.').take(3).enumerate() {
+            n[i] = p.parse().unwrap_or(0);
+        }
+        n
+    };
+    parse(tag) > parse(current)
+}
+
+// Returns (0 up to date, 1 installed, 2 failed) and the message to show.
+fn update_job() -> (usize, String) {
+    let body = match http_get(&format!("https://api.github.com/repos/{REPO}/releases/latest")) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(404) => return (0, "No releases published yet".into()),
+        Err(_) => return (2, "Update check failed (no connection?)".into()),
+    };
+    let cur = env!("CARGO_PKG_VERSION");
+    let Some(tag) = json_strs(&body, "tag_name").first().copied() else { return (2, "Unexpected reply from GitHub".into()) };
+    if !newer(tag, cur) {
+        return (0, format!("Up to date (v{cur})"));
+    }
+    let Some(url) = json_strs(&body, "browser_download_url").into_iter().find(|u| u.ends_with("/memreduct-rs.exe")) else {
+        return (2, format!("{tag} has no memreduct-rs.exe attached"));
+    };
+    let Ok(bytes) = http_get(url) else { return (2, "Download failed".into()) };
+    if bytes.len() < 100_000 || !bytes.starts_with(b"MZ") {
+        return (2, "Downloaded file is not a valid program".into());
+    }
+    let Ok(exe) = std::env::current_exe() else { return (2, "Cannot locate the running program".into()) };
+    let (new, old) = (exe.with_extension("exe.new"), exe.with_extension("exe.old"));
+    // A running exe can be renamed but not overwritten: move it aside, put the new one in its place.
+    let _ = fs::remove_file(&old);
+    let done = fs::write(&new, &bytes).is_ok() && fs::rename(&exe, &old).is_ok() && {
+        let ok = fs::rename(&new, &exe).is_ok();
+        if !ok {
+            let _ = fs::rename(&old, &exe);
+        }
+        ok
+    };
+    let _ = fs::remove_file(&new);
+    if done { (1, format!("Updated to {tag}")) } else { (2, "Could not replace the program file".into()) }
+}
+
+fn start_update() {
+    let s = st();
+    if s.upd_busy {
+        return;
+    }
+    s.upd_busy = true;
+    s.last_upd = Some(Instant::now());
+    s.upd_status = "Checking for updates…".into();
+    let hidden = s.hidden;
+    std::thread::spawn(move || {
+        let (code, msg) = update_job();
+        *UPD_MSG.lock().unwrap() = msg;
+        unsafe { PostMessageW(hidden, WM_APP_UPDATE, code, 0) };
+    });
+}
+
+// The new exe is already in place: start it (it is elevated like us, so no UAC) after releasing the single-instance mutex.
+fn restart() {
+    if let Ok(exe) = std::env::current_exe() {
+        tray(2, [0; 3]);
+        unsafe { CloseHandle(MUTEX) };
+        if std::process::Command::new(exe).arg("-minimized").spawn().is_ok() {
+            unsafe { PostQuitMessage(0) };
+        }
     }
 }
 
@@ -628,6 +773,9 @@ struct State {
     sc: f32,
     page: usize,
     accent: u32,
+    upd_busy: bool,
+    upd_status: String,
+    last_upd: Option<Instant>,
 }
 
 static mut ST: Option<State> = None;
@@ -721,6 +869,9 @@ fn tick() {
     if auto_due(&s.s, p[0], s.last_clean.elapsed().as_secs()) {
         run_clean(mask(&s.s), "auto");
     }
+    if s.s.b[B_AUTOUPD] && !s.upd_busy && s.last_upd.map_or(true, |t| t.elapsed().as_secs() >= 86_400) {
+        start_update();
+    }
     if p != s.pcts {
         s.pcts = p;
         tray(1, p);
@@ -790,6 +941,7 @@ fn on(c: u32) -> u32 {
 // Row ids: toggles are the boolean index, steppers ID_N + number index.
 const ID_N: usize = 32;
 const ID_CLEAN: usize = 64;
+const ID_UPD: usize = 65;
 const ID_NAV: usize = 100;
 const PAGES: [&str; 6] = ["Dashboard", "Regions", "Auto clean", "Tray icon", "General", "About"];
 const PAGE_ROWS: [&[usize]; 6] = [
@@ -797,8 +949,8 @@ const PAGE_ROWS: [&[usize]; 6] = [
     &[0, 1, 7, 4, 3, 2, 6, 5],
     &[B_ATHRESH, ID_N + N_THR, B_ATIMER, ID_N + N_INT, B_ASTB],
     &[B_TRAYBG, ID_N + N_WARN, ID_N + N_DANGER],
-    &[B_AUTOSTART, B_MIN, B_TOP, B_CONFIRM, B_BALLOON, B_SOUND, B_LOG, B_MID, B_HOTKEY, ID_N + N_HK],
-    &[],
+    &[B_AUTOSTART, B_AUTOUPD, B_MIN, B_TOP, B_CONFIRM, B_BALLOON, B_SOUND, B_LOG, B_MID, B_HOTKEY, ID_N + N_HK],
+    &[ID_UPD],
 ];
 const X0: i32 = 156; // content area, 96-dpi units
 const X1: i32 = 524;
@@ -819,6 +971,7 @@ fn label(id: usize) -> &'static str {
         B_MID => "Middle mouse button cleans",
         B_TRAYBG => "Colour the icon by memory level",
         B_AUTOSTART => "Start with Windows",
+        B_AUTOUPD => "Update automatically",
         x if x == ID_N + N_INT => "Timer interval",
         x if x == ID_N + N_THR => "Threshold",
         x if x == ID_N + N_WARN => "Warning level",
@@ -848,6 +1001,9 @@ fn rect_of(page: usize, id: usize) -> (i32, i32, i32, i32) {
     }
     if id == ID_CLEAN {
         return (X0, X1, 276, 40);
+    }
+    if id == ID_UPD {
+        return (X0, X1, 290, 38);
     }
     let k = PAGE_ROWS[page].iter().position(|&r| r == id).unwrap_or(0) as i32;
     (X0, X1, 56 + k * 34, 30)
@@ -993,12 +1149,17 @@ fn paint(hwnd: isize) {
                     ("-help         show this list", false),
                 ];
                 for (i, (t, b)) in lines.iter().enumerate() {
-                    txt(dc, if *b { bold } else { reg }, if *b { C_TEXT } else { C_MUTED }, X0 + 4, 60 + i as i32 * 26, X1, 82 + i as i32 * 26, 0, t);
+                    txt(dc, if *b { bold } else { reg }, if *b { C_TEXT } else { C_MUTED }, X0 + 4, 56 + i as i32 * 24, X1, 78 + i as i32 * 24, 0, t);
                 }
+                let (x0, x1, y, h) = rect_of(5, ID_UPD);
+                let fill = if s.hover == ID_UPD { mix(accent, 60) } else { accent };
+                rrect(dc, x0, y, x1, y + h, 10, fill, None);
+                txt(dc, bold, on(fill), x0, y, x1, y + h, 1, "Check for updates");
+                txt(dc, small, C_MUTED, X0 + 4, y + h + 6, X1, y + h + 28, 0, &s.upd_status);
             }
             _ => {}
         }
-        for &id in PAGE_ROWS[page].iter().filter(|&&id| id != ID_CLEAN) {
+        for &id in PAGE_ROWS[page].iter().filter(|&&id| id != ID_CLEAN && id != ID_UPD) {
             let (x0, x1, y, h) = rect_of(page, id);
             rrect(dc, x0, y, x1, y + h, 8, if s.hover == id { C_HOVER } else { C_CARD }, Some(C_EDGE));
             txt(dc, reg, C_TEXT, x0 + 14, y, x1 - 130, y + h, 0, label(id));
@@ -1035,6 +1196,11 @@ fn click(id: usize, hwnd: isize) {
     let s = st();
     match id {
         ID_CLEAN => return manual_clean(hwnd),
+        ID_UPD => {
+            start_update();
+            unsafe { InvalidateRect(hwnd, null(), 0) };
+            return;
+        }
         ID_NAV.. => {
             s.page = id - ID_NAV;
             s.hover = 0;
@@ -1103,6 +1269,19 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wp: usize, lp: isize) -
         match msg {
             0x113 => tick(), // WM_TIMER
             0x312 => run_clean(mask(&s.s), "hotkey"), // WM_HOTKEY
+            WM_APP_UPDATE => {
+                s.upd_busy = false;
+                s.upd_status = UPD_MSG.lock().unwrap().clone();
+                if wp == 2 {
+                    s.last_upd = Instant::now().checked_sub(Duration::from_secs(82_800)); // retry in an hour
+                }
+                if s.main != 0 {
+                    InvalidateRect(s.main, null(), 0);
+                }
+                if wp == 1 {
+                    restart();
+                }
+            }
             WM_APP_TRAY => match (lp as u32) & 0xFFFF {
                 0x202 => {
                     show_main();
@@ -1228,12 +1407,15 @@ fn main() {
 
     unsafe {
         // Single instance: the mutex lives until the process exits. A second copy just asks the first to show its window.
-        CreateMutexW(null(), 0, w("MemoryCleanerSingleInstance").as_ptr());
+        MUTEX = CreateMutexW(null(), 0, w("MemoryCleanerSingleInstance").as_ptr());
         if GetLastError() == 183 {
             // ERROR_ALREADY_EXISTS; 0x202 = WM_LBUTTONUP, same as a tray click
             let other = FindWindowW(w(CLASS).as_ptr(), w("Memory Cleaner tray").as_ptr());
             PostMessageW(other, WM_APP_TRAY, 0, 0x202);
             return;
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = fs::remove_file(exe.with_extension("exe.old")); // left by the previous self-update
         }
         SetProcessDPIAware();
         let inst = GetModuleHandleW(null());
@@ -1273,6 +1455,9 @@ fn main() {
             sc: GetDpiForSystem() as f32 / 96.0,
             page: 0,
             accent,
+            upd_busy: false,
+            upd_status: String::new(),
+            last_upd: None,
         });
         let hidden = CreateWindowExW(0, class.as_ptr(), w("Memory Cleaner tray").as_ptr(), 0, 0, 0, 0, 0, 0, 0, inst, null());
         st().hidden = hidden;
@@ -1304,6 +1489,14 @@ mod tests {
         s.b[B_ATHRESH] = false;
         s.b[B_ATIMER] = true; // default 30 min
         assert!(!auto_due(&s, 0, 1799) && auto_due(&s, 0, 1800), "timer");
+    }
+
+    #[test]
+    fn update_parsing() {
+        assert!(newer("v0.2.0", "0.1.2") && newer("v0.1.10", "0.1.9") && !newer("v0.1.2", "0.1.2") && !newer("v0.1", "0.1.0"));
+        let j = r#"{"tag_name": "v0.3.0","assets":[{"browser_download_url":"https://x/setup.exe"},{"browser_download_url": "https://x/memreduct-rs.exe"}]}"#;
+        assert_eq!(json_strs(j, "tag_name"), ["v0.3.0"]);
+        assert_eq!(json_strs(j, "browser_download_url").len(), 2);
     }
 
     #[test]
