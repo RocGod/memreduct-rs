@@ -1045,6 +1045,9 @@ unsafe fn circle(dc: isize, l: i32, t: i32, r: i32, b: i32, col: u32) {
 
 // align: 0 left, 1 center, 2 right. Single line, vertically centred, ellipsis when too long.
 unsafe fn txt(dc: isize, font: isize, col: u32, l: i32, t: i32, r: i32, b: i32, align: u32, s: &str) {
+    if s.is_empty() {
+        return; // DrawTextW on an empty buffer's dangling pointer crashed the About page
+    }
     SelectObject(dc, font);
     SetTextColor(dc, col);
     let v: Vec<u16> = s.encode_utf16().collect();
