@@ -200,7 +200,6 @@ extern "system" {
     fn AdjustWindowRect(r: *mut Rect, style: u32, menu: i32) -> i32;
     fn LoadCursorW(inst: isize, name: *const u16) -> isize;
     fn LoadIconW(inst: isize, name: *const u16) -> isize;
-    fn CreateIcon(inst: isize, w: i32, h: i32, planes: u8, bpp: u8, and: *const u8, xor: *const u8) -> isize;
     fn DestroyIcon(i: isize) -> i32;
     fn CreatePopupMenu() -> isize;
     fn AppendMenuW(m: isize, flags: u32, id: usize, s: *const u16) -> i32;
@@ -707,63 +706,76 @@ fn restart() {
 
 // ---------- tray icon ----------
 
-// 3x5 pixel digits, one row per entry (bit 2 = left column).
-const DIGITS: [[u8; 5]; 10] = [
-    [0b111, 0b101, 0b101, 0b101, 0b111],
-    [0b010, 0b110, 0b010, 0b010, 0b111],
-    [0b111, 0b001, 0b111, 0b100, 0b111],
-    [0b111, 0b001, 0b111, 0b001, 0b111],
-    [0b101, 0b101, 0b111, 0b001, 0b001],
-    [0b111, 0b100, 0b111, 0b001, 0b111],
-    [0b111, 0b100, 0b111, 0b101, 0b111],
-    [0b111, 0b001, 0b010, 0b010, 0b010],
-    [0b111, 0b101, 0b111, 0b101, 0b111],
-    [0b111, 0b101, 0b111, 0b001, 0b111],
-];
-const ICON_N: usize = 32;
-
-// The original's tray colours: green normal, orange at the warning level, red at the danger level.
+// Tray colours: green normally, orange at the warning level, red at the danger level. Dark grey when colouring is off.
 fn level_color(s: &Settings, percent: u32) -> u32 {
     if !s.b[B_TRAYBG] {
-        rgb(26, 24, 24)
+        rgb(96, 96, 128)
     } else if percent >= s.n[N_DANGER] {
-        rgb(0xEC, 0x1C, 0x24)
+        rgb(0xE5, 0x48, 0x4D)
     } else if percent >= s.n[N_WARN] {
-        rgb(0xFF, 0x80, 0x40)
+        rgb(0xF5, 0xA5, 0x24)
     } else {
-        rgb(0, 0x80, 0x40)
+        rgb(0x2F, 0xB6, 0x7C)
     }
 }
 
-// Memory percentage as white digits on the level colour, as a 32x32 BGRA icon.
-fn make_icon(percent: u32, bg: u32) -> isize {
-    let n = ICON_N;
-    let mut px = vec![0u8; n * n * 4];
-    for p in px.chunks_exact_mut(4) {
-        p.copy_from_slice(&[(bg >> 16) as u8, (bg >> 8) as u8, bg as u8, 255]);
-    }
+// A dark tile that fills from the bottom with the level colour, with the percentage on top. Drawn at the exact tray size (no scaling)
+// with the fill edge snapped to whole pixels and grid-fitted text, so it stays crisp at 16/20/24/32 px.
+fn icon_bitmap(percent: u32, fill: u32, n: i32) -> isize {
     let p = percent.min(100);
-    let text: Vec<u8> = if p >= 100 { vec![1, 0, 0] } else if p >= 10 { vec![(p / 10) as u8, (p % 10) as u8] } else { vec![p as u8] };
-    let sc = if text.len() == 3 { 2 } else { 3 };
-    let (gw, gh) = (3 * sc, 5 * sc);
-    let width = text.len() * gw + (text.len() - 1) * sc;
-    let (x0, y0) = ((n - width) / 2, (n - gh) / 2);
-    for (k, d) in text.iter().enumerate() {
-        for (row, bits) in DIGITS[*d as usize].iter().enumerate() {
-            for col in 0..3 {
-                if bits & (0b100 >> col) != 0 {
-                    for dy in 0..sc {
-                        for dx in 0..sc {
-                            let i = ((y0 + row * sc + dy) * n + x0 + k * (gw + sc) + col * sc + dx) * 4;
-                            px[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
-                        }
-                    }
-                }
+    unsafe {
+        let (mut bmp, mut g, mut br) = (0isize, 0isize, 0isize);
+        GdipCreateBitmapFromScan0(n, n, 0, 0x0026_200A, null_mut(), &mut bmp); // 32bpp ARGB
+        GdipGetImageGraphicsContext(bmp, &mut g);
+        GdipSetSmoothingMode(g, 4);
+        GdipSetTextRenderingHint(g, 3); // anti-aliased + grid-fitted: sharp stems at small sizes
+        let nf = n as f32;
+        let tile = rr_path(0.5, 0.5, nf - 0.5, nf - 0.5, (nf * 0.4).round());
+        GdipCreateSolidFill(argb(rgb(29, 29, 46), 255), &mut br);
+        GdipFillPath(g, br, tile);
+        GdipDeleteBrush(br);
+        let h = (nf * p as f32 / 100.0).round();
+        if h > 0.0 {
+            GdipSetClipPath(g, tile, 0);
+            for (col, a, y, hh) in [(fill, 255, nf - h, h), (rgb(255, 255, 255), 90, nf - h, 1.0)] {
+                GdipCreateSolidFill(argb(col, a), &mut br); // fill, then a light line on its top edge
+                GdipFillRectangle(g, br, 0.0, y, nf, hh);
+                GdipDeleteBrush(br);
             }
+            GdipResetClip(g);
         }
+        let (mut fam, mut font, mut fmt, mut pen) = (0isize, 0isize, 0isize, 0isize);
+        GdipCreateFontFamilyFromName(w("Segoe UI").as_ptr(), 0, &mut fam);
+        GdipCreateFont(fam, (nf * if p >= 100 { 0.44 } else { 0.62 }).round(), 1, 2, &mut font); // bold, pixels
+        GdipCreateStringFormat(0, 0, &mut fmt);
+        GdipSetStringFormatAlign(fmt, 1);
+        GdipSetStringFormatLineAlign(fmt, 1);
+        let text = w(&p.to_string());
+        let shadow = if n >= 24 { vec![(1.0, rgb(0, 0, 0), 140)] } else { vec![] }; // too small for a shadow at 16-20 px
+        for (dy, col, a) in shadow.into_iter().chain([(0.0, rgb(255, 255, 255), 255)]) {
+            GdipCreateSolidFill(argb(col, a), &mut br);
+            GdipDrawString(g, text.as_ptr(), text.len() as i32 - 1, font, &RectF { x: 0.0, y: dy, w: nf, h: nf }, fmt, br);
+            GdipDeleteBrush(br);
+        }
+        GdipCreatePen1(argb(rgb(255, 255, 255), 46), 1.0, 0, &mut pen);
+        GdipDrawPath(g, pen, tile);
+        GdipDeletePen(pen);
+        GdipDeleteStringFormat(fmt);
+        GdipDeleteFont(font);
+        GdipDeleteFontFamily(fam);
+        GdipDeletePath(tile);
+        GdipDeleteGraphics(g);
+        bmp
     }
-    let and = vec![0u8; n * n / 8];
-    unsafe { CreateIcon(GetModuleHandleW(null()), n as i32, n as i32, 1, 32, and.as_ptr(), px.as_ptr()) }
+}
+
+fn make_icon(percent: u32, fill: u32) -> isize {
+    unsafe {
+        let (bmp, mut icon) = (icon_bitmap(percent, fill, GetSystemMetrics(49).max(16)), 0isize); // SM_CXSMICON
+        GdipCreateHICONFromBitmap(bmp, &mut icon);
+        GdipDisposeImage(bmp);
+        icon
+    }
 }
 
 fn put(dst: &mut [u16], s: &str) {
@@ -957,6 +969,7 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" {
     fn GetClientRect(h: isize, r: *mut Rect) -> i32;
+    fn GetSystemMetrics(i: i32) -> i32;
     fn DrawTextW(dc: isize, s: *const u16, n: i32, r: *mut Rect, flags: u32) -> i32;
     fn SetCursor(c: isize) -> isize;
     fn TrackMouseEvent(t: *mut TrackMouse) -> i32;
@@ -1072,8 +1085,8 @@ fn d(x: i32) -> i32 {
     (x as f32 * st().sc).round() as i32
 }
 
-// Anti-aliased shapes through GDI+ (GDI's RoundRect/Ellipse have jagged edges). It is started lazily with the first window,
-// so the tray-only process never loads it. A Graphics object per call is cheap and guarantees the drawing is flushed to the DC.
+// Anti-aliased shapes and text through GDI+ (GDI's RoundRect/Ellipse have jagged edges). A Graphics object per call is cheap and
+// guarantees the drawing is flushed to the DC.
 #[repr(C)]
 struct GpInput {
     version: u32,
@@ -1096,6 +1109,49 @@ extern "system" {
     fn GdipFillPath(g: isize, b: isize, p: isize) -> i32;
     fn GdipFillRectangle(g: isize, b: isize, x: f32, y: f32, w: f32, h: f32) -> i32;
     fn GdipFillEllipse(g: isize, b: isize, x: f32, y: f32, w: f32, h: f32) -> i32;
+    fn GdipCreateBitmapFromScan0(w: i32, h: i32, stride: i32, fmt: i32, scan0: *mut u8, bmp: *mut isize) -> i32;
+    fn GdipGetImageGraphicsContext(img: isize, g: *mut isize) -> i32;
+    fn GdipCreateHICONFromBitmap(bmp: isize, icon: *mut isize) -> i32;
+    fn GdipDisposeImage(img: isize) -> i32;
+    fn GdipSetClipPath(g: isize, path: isize, mode: i32) -> i32;
+    fn GdipResetClip(g: isize) -> i32;
+    fn GdipCreatePen1(argb: u32, width: f32, unit: i32, pen: *mut isize) -> i32;
+    fn GdipDeletePen(pen: isize) -> i32;
+    fn GdipDrawPath(g: isize, pen: isize, path: isize) -> i32;
+    fn GdipSetTextRenderingHint(g: isize, hint: i32) -> i32;
+    fn GdipCreateFontFamilyFromName(name: *const u16, coll: isize, fam: *mut isize) -> i32;
+    fn GdipDeleteFontFamily(f: isize) -> i32;
+    fn GdipCreateFont(fam: isize, size: f32, style: i32, unit: i32, font: *mut isize) -> i32;
+    fn GdipDeleteFont(f: isize) -> i32;
+    fn GdipCreateStringFormat(flags: i32, lang: u16, fmt: *mut isize) -> i32;
+    fn GdipDeleteStringFormat(f: isize) -> i32;
+    fn GdipSetStringFormatAlign(f: isize, a: i32) -> i32;
+    fn GdipSetStringFormatLineAlign(f: isize, a: i32) -> i32;
+    fn GdipDrawString(g: isize, s: *const u16, len: i32, font: isize, rect: *const RectF, fmt: isize, brush: isize) -> i32;
+}
+
+#[repr(C)]
+struct RectF {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+// COLORREF (0x00BBGGRR) + alpha -> GDI+ ARGB.
+fn argb(col: u32, a: u32) -> u32 {
+    a << 24 | (col & 255) << 16 | (col >> 8 & 255) << 8 | col >> 16 & 255
+}
+
+// Rounded-rectangle path with corner diameter k (caller deletes it).
+unsafe fn rr_path(l: f32, t: f32, r: f32, b: f32, k: f32) -> isize {
+    let mut path = 0isize;
+    GdipCreatePath(0, &mut path);
+    for (x, y, start) in [(l, t, 180.0), (r - k, t, 270.0), (r - k, b - k, 0.0), (l, b - k, 90.0)] {
+        GdipAddPathArc(path, x, y, k, k, start, 90.0);
+    }
+    GdipClosePathFigure(path);
+    path
 }
 
 fn gdip_start() {
@@ -1108,10 +1164,10 @@ fn gdip_start() {
 
 // Fills a rounded rectangle (device pixels; rad = corner radius) or, with `ellipse`, the ellipse in the same box.
 unsafe fn fill_shape(dc: isize, (l, t, r, b): (f32, f32, f32, f32), rad: f32, col: u32, ellipse: bool) {
-    let (mut g, mut br, mut path) = (0isize, 0isize, 0isize);
+    let (mut g, mut br) = (0isize, 0isize);
     GdipCreateFromHDC(dc, &mut g);
     GdipSetSmoothingMode(g, 4); // SmoothingModeAntiAlias
-    GdipCreateSolidFill(0xFF00_0000 | (col & 255) << 16 | (col >> 8 & 255) << 8 | col >> 16 & 255, &mut br); // COLORREF -> ARGB
+    GdipCreateSolidFill(argb(col, 255), &mut br);
     let (w, h) = (r - l, b - t);
     let k = (rad * 2.0).min(w).min(h);
     if ellipse {
@@ -1119,11 +1175,7 @@ unsafe fn fill_shape(dc: isize, (l, t, r, b): (f32, f32, f32, f32), rad: f32, co
     } else if k < 1.0 {
         GdipFillRectangle(g, br, l, t, w, h);
     } else {
-        GdipCreatePath(0, &mut path);
-        for (x, y, start) in [(l, t, 180.0), (r - k, t, 270.0), (r - k, b - k, 0.0), (l, b - k, 90.0)] {
-            GdipAddPathArc(path, x, y, k, k, start, 90.0);
-        }
-        GdipClosePathFigure(path);
+        let path = rr_path(l, t, r, b, k);
         GdipFillPath(g, br, path);
         GdipDeletePath(path);
     }
@@ -1558,6 +1610,7 @@ fn main() {
         });
         let hidden = CreateWindowExW(0, class.as_ptr(), w("Memory Cleaner tray").as_ptr(), 0, 0, 0, 0, 0, 0, 0, inst, null());
         st().hidden = hidden;
+        gdip_start();
         tray(0, st().pcts);
         apply_hotkey();
         SetTimer(hidden, 1, 1000, null());
@@ -1599,9 +1652,10 @@ mod tests {
     #[test]
     fn tray_levels() {
         let s = Settings::default();
-        assert_eq!(level_color(&s, 69), rgb(0, 0x80, 0x40));
-        assert_eq!(level_color(&s, 70), rgb(0xFF, 0x80, 0x40));
-        assert_eq!(level_color(&s, 90), rgb(0xEC, 0x1C, 0x24));
+        let (green, orange, red) = (rgb(0x2F, 0xB6, 0x7C), rgb(0xF5, 0xA5, 0x24), rgb(0xE5, 0x48, 0x4D));
+        assert_eq!((level_color(&s, 69), level_color(&s, 70), level_color(&s, 90)), (green, orange, red));
+        gdip_start();
+        assert_ne!(make_icon(42, green), 0, "icon renders");
     }
 
     #[test]
