@@ -1,11 +1,11 @@
 [Setup]
 AppName=memreduct-rs
-AppVersion=0.2.0
+AppVersion=0.2.1
 AppPublisher=Roc Wang
 DefaultDirName={autopf}\memreduct-rs
 DefaultGroupName=memreduct-rs
 OutputDir=dist
-OutputBaseFilename=memreduct-rs-setup-0.2.0
+OutputBaseFilename=memreduct-rs-setup-0.2.1
 SetupIconFile=icon\icon.ico
 UninstallDisplayIcon={app}\memreduct-rs.exe
 LicenseFile=LICENSE
