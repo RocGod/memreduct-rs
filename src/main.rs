@@ -170,7 +170,6 @@ extern "system" {
     fn CreateSolidBrush(color: u32) -> isize;
     fn DeleteObject(o: isize) -> i32;
     fn SelectObject(dc: isize, o: isize) -> isize;
-    fn GetStockObject(i: i32) -> isize;
     fn SetBkMode(dc: isize, mode: i32) -> i32;
     fn SetTextColor(dc: isize, c: u32) -> u32;
 }
@@ -895,9 +894,6 @@ extern "system" {
     fn CreateCompatibleBitmap(dc: isize, w: i32, h: i32) -> isize;
     fn BitBlt(dst: isize, x: i32, y: i32, w: i32, h: i32, src: isize, sx: i32, sy: i32, rop: u32) -> i32;
     fn DeleteDC(dc: isize) -> i32;
-    fn RoundRect(dc: isize, l: i32, t: i32, r: i32, b: i32, rw: i32, rh: i32) -> i32;
-    fn Ellipse(dc: isize, l: i32, t: i32, r: i32, b: i32) -> i32;
-    fn CreatePen(style: i32, width: i32, color: u32) -> isize;
     fn CreateFontW(h: i32, w: i32, esc: i32, ori: i32, weight: i32, it: u32, ul: u32, so: u32, cs: u32, op: u32, cp: u32, q: u32, pf: u32, face: *const u16) -> isize;
 }
 #[link(name = "user32")]
@@ -1018,29 +1014,79 @@ fn d(x: i32) -> i32 {
     (x as f32 * st().sc).round() as i32
 }
 
+// Anti-aliased shapes through GDI+ (GDI's RoundRect/Ellipse have jagged edges). It is started lazily with the first window,
+// so the tray-only process never loads it. A Graphics object per call is cheap and guarantees the drawing is flushed to the DC.
+#[repr(C)]
+struct GpInput {
+    version: u32,
+    callback: usize,
+    no_thread: i32,
+    no_codecs: i32,
+}
+#[link(name = "gdiplus")]
+extern "system" {
+    fn GdiplusStartup(token: *mut usize, input: *const GpInput, output: *mut c_void) -> i32;
+    fn GdipCreateFromHDC(dc: isize, g: *mut isize) -> i32;
+    fn GdipDeleteGraphics(g: isize) -> i32;
+    fn GdipSetSmoothingMode(g: isize, mode: i32) -> i32;
+    fn GdipCreateSolidFill(argb: u32, b: *mut isize) -> i32;
+    fn GdipDeleteBrush(b: isize) -> i32;
+    fn GdipCreatePath(fill: i32, p: *mut isize) -> i32;
+    fn GdipDeletePath(p: isize) -> i32;
+    fn GdipAddPathArc(p: isize, x: f32, y: f32, w: f32, h: f32, start: f32, sweep: f32) -> i32;
+    fn GdipClosePathFigure(p: isize) -> i32;
+    fn GdipFillPath(g: isize, b: isize, p: isize) -> i32;
+    fn GdipFillRectangle(g: isize, b: isize, x: f32, y: f32, w: f32, h: f32) -> i32;
+    fn GdipFillEllipse(g: isize, b: isize, x: f32, y: f32, w: f32, h: f32) -> i32;
+}
+
+fn gdip_start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut token = 0usize;
+        unsafe { GdiplusStartup(&mut token, &GpInput { version: 1, callback: 0, no_thread: 0, no_codecs: 0 }, null_mut()) };
+    });
+}
+
+// Fills a rounded rectangle (device pixels; rad = corner radius) or, with `ellipse`, the ellipse in the same box.
+unsafe fn fill_shape(dc: isize, (l, t, r, b): (f32, f32, f32, f32), rad: f32, col: u32, ellipse: bool) {
+    let (mut g, mut br, mut path) = (0isize, 0isize, 0isize);
+    GdipCreateFromHDC(dc, &mut g);
+    GdipSetSmoothingMode(g, 4); // SmoothingModeAntiAlias
+    GdipCreateSolidFill(0xFF00_0000 | (col & 255) << 16 | (col >> 8 & 255) << 8 | col >> 16 & 255, &mut br); // COLORREF -> ARGB
+    let (w, h) = (r - l, b - t);
+    let k = (rad * 2.0).min(w).min(h);
+    if ellipse {
+        GdipFillEllipse(g, br, l, t, w, h);
+    } else if k < 1.0 {
+        GdipFillRectangle(g, br, l, t, w, h);
+    } else {
+        GdipCreatePath(0, &mut path);
+        for (x, y, start) in [(l, t, 180.0), (r - k, t, 270.0), (r - k, b - k, 0.0), (l, b - k, 90.0)] {
+            GdipAddPathArc(path, x, y, k, k, start, 90.0);
+        }
+        GdipClosePathFigure(path);
+        GdipFillPath(g, br, path);
+        GdipDeletePath(path);
+    }
+    GdipDeleteBrush(br);
+    GdipDeleteGraphics(g);
+}
+
+// Rounded rectangle in layout units; `edge` adds a 1 px border (drawn as an edge-coloured shape with the fill inset by one pixel).
 unsafe fn rrect(dc: isize, l: i32, t: i32, r: i32, b: i32, rad: i32, col: u32, edge: Option<u32>) {
-    let br = CreateSolidBrush(col);
-    let pen = match edge {
-        Some(e) => CreatePen(0, 1, e),
-        None => GetStockObject(8),
-    };
-    let (ob, op) = (SelectObject(dc, br), SelectObject(dc, pen));
-    RoundRect(dc, d(l), d(t), d(r), d(b), d(rad) * 2, d(rad) * 2);
-    SelectObject(dc, op);
-    SelectObject(dc, ob);
-    DeleteObject(br);
-    if edge.is_some() {
-        DeleteObject(pen);
+    let (l, t, r, b, rad) = (d(l) as f32, d(t) as f32, d(r) as f32, d(b) as f32, d(rad) as f32);
+    match edge {
+        Some(e) => {
+            fill_shape(dc, (l, t, r, b), rad, e, false);
+            fill_shape(dc, (l + 1.0, t + 1.0, r - 1.0, b - 1.0), (rad - 1.0).max(0.0), col, false);
+        }
+        None => fill_shape(dc, (l, t, r, b), rad, col, false),
     }
 }
 
 unsafe fn circle(dc: isize, l: i32, t: i32, r: i32, b: i32, col: u32) {
-    let br = CreateSolidBrush(col);
-    let (ob, op) = (SelectObject(dc, br), SelectObject(dc, GetStockObject(8)));
-    Ellipse(dc, d(l), d(t), d(r), d(b));
-    SelectObject(dc, op);
-    SelectObject(dc, ob);
-    DeleteObject(br);
+    fill_shape(dc, (d(l) as f32, d(t) as f32, d(r) as f32, d(b) as f32), 0.0, col, true);
 }
 
 // align: 0 left, 1 center, 2 right. Single line, vertically centred, ellipsis when too long.
@@ -1246,6 +1292,7 @@ fn show_main() {
             SetForegroundWindow(s.main);
             return;
         }
+        gdip_start();
         let style = 0x00C0_0000 | 0x8_0000 | 0x2_0000; // caption, system menu, minimize button
         let mut rc = Rect { l: 0, t: 0, r: d(540), b: d(440) };
         AdjustWindowRect(&mut rc, style, 0);
