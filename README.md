@@ -2,11 +2,11 @@
 
 # memreduct-rs: free RAM cleaner for Windows 10 & 11
 
-**memreduct-rs** is a free, tiny (about 330 KB) memory cleaner and RAM optimizer for Windows, written in Rust with no dependencies. It frees RAM by emptying working sets and the modified and standby page lists, runs from the system tray, can clean automatically on a timer, and can start with Windows.
+**memreduct-rs** is a free, tiny (about 330 KB) memory cleaner and RAM optimizer for Windows, written in Rust with no dependencies. It frees RAM by emptying working sets, the file cache, registry cache and the modified and standby page lists, runs from the system tray, can clean automatically on a timer, and can start with Windows.
 
 This is a from-scratch Rust rebuild inspired by [Mem Reduct](https://github.com/henrypp/memreduct) by [Henry++](https://github.com/henrypp). Full credit to the original app and its author.
 
-<p align="center"><img src="docs/app.png" width="346" alt="memreduct-rs main window: memory usage cards, Clean memory button and options"></p>
+<p align="center"><img src="docs/app.png" width="546" alt="memreduct-rs main window: sidebar, memory usage cards and Clean memory button"></p>
 
 ## Download
 
@@ -19,13 +19,15 @@ Windows may show a SmartScreen warning because the exe is unsigned. Choose **Mor
 
 ## Features
 
-- Live memory usage cards with a one-click **Clean memory** button
-- Choose what to clean: working sets, modified page list, standby list, low-priority standby list
-- Auto-clean on a timer (1 minute to 24 hours, default 30)
-- Middle-click to clean
-- Start with Windows option and single-instance protection (launching it twice just shows the running window)
-- Tray icon with Show / Clean memory / Start with Windows / Exit
-- Dark UI; settings saved to `%APPDATA%\memreduct-rs\settings.txt`
+- Sidebar window (Dashboard, Regions, Auto clean, Tray icon, General, About) with a glass look: acrylic backdrop on Windows 11, flat tints on Windows 10, accent colour taken from Windows
+- Live physical memory, page file and system cache usage with a one-click **Clean memory** button
+- The same eight regions as Mem Reduct: working set, system file cache, modified file cache, modified page list, standby list, standby list (priority 0), registry cache, combine memory lists
+- Auto clean when memory use reaches a threshold (default 90%, 30 s cooldown) and/or on a timer (1 minute to 24 hours); standby/modified lists are skipped unless allowed
+- Tray icon shows the percentage and turns orange at the warning level and red at the danger level; the tooltip shows all three usages
+- Result notification (with optional sound), confirmation prompt, log file (`clean.log`), always on top, start in the tray
+- Global hotkey (Ctrl+F1 to F12), middle-click to clean, start with Windows, single-instance protection
+- Command line: `-clean`, `-clean:full`, `-minimized`, `-help`
+- Settings saved to `%APPDATA%\memreduct-rs\settings.txt`
 
 ## Requirements
 

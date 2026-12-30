@@ -2,15 +2,17 @@
 
 // Memory Cleaner: a Rust rebuild of the memory-list cleaning features, on raw Win32 (no GUI crates)
 // so the idle footprint stays tiny. Numbers and rules come from app/MECHANICS.md.
-// ponytail: standby-list and low-priority commands use the public Windows values; combine-memory-lists is not implemented yet.
+// ponytail: no true blur (GDI can't do per-pixel alpha); "glass" is AlphaBlend tints over a gradient. Dark theme only.
+// ponytail: tray icon transparency/antialiasing options from the original are not implemented; tooltip refreshes only when the % changes.
 
 use std::{
     ffi::c_void,
     fs,
+    io::Write,
     mem::{size_of, zeroed},
     path::PathBuf,
     ptr::{null, null_mut},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 // ---------- Win32 FFI ----------
@@ -137,6 +139,12 @@ extern "system" {
     fn K32EmptyWorkingSet(process: isize) -> i32;
     fn CreateMutexW(attr: *const c_void, owner: i32, name: *const u16) -> isize;
     fn GetLastError() -> u32;
+    fn FindFirstVolumeW(buf: *mut u16, len: u32) -> isize;
+    fn FindNextVolumeW(h: isize, buf: *mut u16, len: u32) -> i32;
+    fn FindVolumeClose(h: isize) -> i32;
+    fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *const c_void, disp: u32, flags: u32, tmpl: isize) -> isize;
+    fn FlushFileBuffers(h: isize) -> i32;
+    fn GetLocalTime(t: *mut [u16; 8]);
 }
 #[link(name = "psapi")]
 extern "system" {
@@ -204,6 +212,9 @@ extern "system" {
     fn RegisterWindowMessageW(s: *const u16) -> u32;
     fn FindWindowW(class: *const u16, title: *const u16) -> isize;
     fn PostMessageW(h: isize, m: u32, w: usize, l: isize) -> i32;
+    fn RegisterHotKey(h: isize, id: i32, mods: u32, vk: u32) -> i32;
+    fn UnregisterHotKey(h: isize, id: i32) -> i32;
+    fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
 }
 
 const VK_MBUTTON: i32 = 0x04;
@@ -261,12 +272,20 @@ fn perf_info() -> PerfInfo {
     p
 }
 
-fn memory_percent() -> u32 {
-    let m = mem_status();
-    if m.total_phys == 0 {
-        return 0;
-    }
-    ((m.total_phys.saturating_sub(m.avail_phys) as f64 / m.total_phys as f64) * 100.0).round() as u32
+// (title, used, total) for physical memory, page file and system cache.
+fn usage() -> [(&'static str, u64, u64); 3] {
+    let (m, perf) = (mem_status(), perf_info());
+    let (total, ptotal) = (m.total_phys.max(1), m.total_page.max(1));
+    let sys = (perf.system_cache as u64).saturating_mul(perf.page_size as u64).min(total);
+    [
+        ("Physical memory", total.saturating_sub(m.avail_phys), total),
+        ("Page file", ptotal.saturating_sub(m.avail_page), ptotal),
+        ("System cache", sys, total),
+    ]
+}
+
+fn pct(used: u64, total: u64) -> u32 {
+    (used as f64 / total.max(1) as f64 * 100.0).round() as u32
 }
 
 fn enable_privilege(name: &str) {
@@ -284,50 +303,156 @@ fn enable_privilege(name: &str) {
     }
 }
 
+fn nt(class: u32, p: *mut c_void, len: u32) -> bool {
+    unsafe { NtSetSystemInformation(class, p, len) == 0 }
+}
+
 fn memory_list(command: u32) -> bool {
     let mut c = command;
-    unsafe { NtSetSystemInformation(80, &mut c as *mut u32 as *mut c_void, 4) == 0 }
+    nt(80, &mut c as *mut u32 as *mut c_void, 4)
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct Regions {
-    working: bool,
-    modified: bool,
-    standby: bool,
-    low_standby: bool,
+// Flushes every volume's write cache (the original does this through the mount manager; this enumerates the same volumes).
+fn flush_volumes() {
+    unsafe {
+        let mut name = [0u16; 64];
+        let h = FindFirstVolumeW(name.as_mut_ptr(), 64);
+        if h == -1 {
+            return;
+        }
+        loop {
+            let n = name.iter().position(|&c| c == 0).unwrap_or(1);
+            name[n - 1] = 0; // "\\?\Volume{..}\" -> "\\?\Volume{..}": open the volume, not its root directory
+            let v = CreateFileW(name.as_ptr(), 0x4000_0000, 3, null(), 3, 0, 0);
+            if v != -1 {
+                FlushFileBuffers(v);
+                CloseHandle(v);
+            }
+            if FindNextVolumeW(h, name.as_mut_ptr(), 64) == 0 {
+                break;
+            }
+        }
+        FindVolumeClose(h);
+    }
 }
 
-impl Regions {
-    const DEFAULT: Regions = Regions { working: true, modified: true, standby: false, low_standby: false };
-    const FULL: Regions = Regions { working: true, modified: true, standby: true, low_standby: true };
+// Region bits are the original's REDUCT_* values (1 << index into this list).
+const REGIONS: [&str; 8] = [
+    "Working set",
+    "System file cache",
+    "Standby list (priority 0)",
+    "Standby list",
+    "Modified page list",
+    "Combine memory lists",
+    "Registry cache",
+    "Modified file cache",
+];
+const MASK_FREEZES: u32 = 0b0001_1000; // standby + modified lists
+
+fn region_names(mask: u32) -> String {
+    (0..8).filter(|i| mask & 1 << i != 0).map(|i| REGIONS[i]).collect::<Vec<_>>().join(", ")
 }
 
-fn clean(r: Regions) -> Result<(), String> {
+// Runs the selected regions in the original's order. Ok = names of regions Windows refused (e.g. unsupported on this version).
+fn clean(mask: u32) -> Result<Vec<&'static str>, String> {
+    if unsafe { IsUserAnAdmin() } == 0 {
+        return Err(ADMIN_MSG.into());
+    }
     enable_privilege("SeProfileSingleProcessPrivilege");
     enable_privilege("SeIncreaseQuotaPrivilege");
-    for (on, cmd) in [(r.working, 2), (r.modified, 3), (r.standby, 4), (r.low_standby, 5)] {
-        if on && !memory_list(cmd) {
-            return Err(ADMIN_MSG.into());
+    let mut file_cache = [0usize; 8]; // SYSTEM_FILECACHE_INFORMATION: min/max working set = MAXSIZE_T drops the cache
+    file_cache[3] = usize::MAX;
+    file_cache[4] = usize::MAX;
+    let mut combine = [0usize; 3]; // MEMORY_COMBINE_INFORMATION_EX, zeroed
+    let mut failed = vec![];
+    for i in [0, 1, 7, 4, 3, 2, 6, 5] {
+        if mask & 1 << i == 0 {
+            continue;
+        }
+        let ok = match i {
+            0 => memory_list(2),
+            1 => nt(81, file_cache.as_mut_ptr() as *mut c_void, 64),
+            7 => {
+                flush_volumes();
+                true
+            }
+            4 => memory_list(3),
+            3 => memory_list(4),
+            2 => memory_list(5),
+            6 => nt(155, null_mut(), 0),
+            _ => nt(130, combine.as_mut_ptr() as *mut c_void, 24),
+        };
+        if !ok {
+            failed.push(REGIONS[i]);
         }
     }
-    Ok(())
+    Ok(failed)
 }
 
 // ---------- settings ----------
 
+// Booleans live in one array so loading, saving and the UI toggles share one code path.
+// Indices 0..8 are the cleaning regions (bit i of the mask).
+const B_STB: usize = 3;
+const B_MOD: usize = 4;
+const B_ATHRESH: usize = 8;
+const B_ATIMER: usize = 9;
+const B_ASTB: usize = 10;
+const B_BALLOON: usize = 11;
+const B_SOUND: usize = 12;
+const B_LOG: usize = 13;
+const B_CONFIRM: usize = 14;
+const B_TOP: usize = 15;
+const B_MIN: usize = 16;
+const B_HOTKEY: usize = 17;
+const B_MID: usize = 18;
+const B_TRAYBG: usize = 19;
+const B_AUTOSTART: usize = 20; // virtual: the registry is the source of truth
+const NB: usize = 21;
+const BNAMES: [&str; NB] = [
+    "r_ws", "r_sfc", "r_low", "r_stb", "r_mod", "r_comb", "r_reg", "r_mfc", "a_thresh", "a_timer", "a_standby", "balloon", "sound", "log",
+    "confirm", "ontop", "minimized", "hotkey", "midclick", "traybg", "",
+];
+const BDEFAULT: [bool; NB] = [
+    true, true, true, false, false, true, true, true, false, false, false, true, true, false, true, false, false, false, true, true, false,
+];
+
+// Numbers: timer minutes, threshold %, warning %, danger %, hotkey F-key index (Ctrl+F1..F12).
+const N_INT: usize = 0;
+const N_THR: usize = 1;
+const N_WARN: usize = 2;
+const N_DANGER: usize = 3;
+const N_HK: usize = 4;
+const NN: usize = 5;
+const NNAMES: [&str; NN] = ["interval", "threshold", "warn", "danger", "hotkey_fn"];
+const NDEFAULT: [u32; NN] = [30, 90, 70, 90, 0];
+const STEPS: [&[u32]; NN] = [
+    &[1, 5, 10, 15, 30, 60, 120, 360, 1440],
+    &[50, 60, 70, 80, 85, 90, 95],
+    &[50, 60, 65, 70, 75, 80],
+    &[80, 85, 90, 95, 98],
+    &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+];
+
 #[derive(Clone, PartialEq)]
 struct Settings {
-    interval: u32,
-    auto_on: bool,
-    auto_standby: bool,
-    hotkey_on: bool,
-    manual: Regions,
+    b: [bool; NB],
+    n: [u32; NN],
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { interval: 30, auto_on: false, auto_standby: false, hotkey_on: true, manual: Regions::DEFAULT }
+        Settings { b: BDEFAULT, n: NDEFAULT }
     }
+}
+
+fn mask(s: &Settings) -> u32 {
+    (0..8).filter(|&i| s.b[i]).fold(0, |m, i| m | 1 << i)
+}
+
+// The original's two triggers: memory-use threshold (30 s cooldown) and a timer measured from the last clean.
+fn auto_due(s: &Settings, percent: u32, since_last_clean: u64) -> bool {
+    (s.b[B_ATHRESH] && percent >= s.n[N_THR] && since_last_clean >= 30) || (s.b[B_ATIMER] && since_last_clean >= s.n[N_INT] as u64 * 60)
 }
 
 fn settings_path() -> PathBuf {
@@ -337,19 +462,11 @@ fn settings_path() -> PathBuf {
 fn load_settings() -> Settings {
     let mut s = Settings::default();
     let Ok(text) = fs::read_to_string(settings_path()) else { return s };
-    for line in text.lines() {
-        let Some((k, v)) = line.split_once('=') else { continue };
-        let b = v == "1";
-        match k {
-            "interval" => s.interval = v.parse::<u32>().unwrap_or(30).clamp(1, 1440),
-            "auto_on" => s.auto_on = b,
-            "auto_standby" => s.auto_standby = b,
-            "hotkey_on" => s.hotkey_on = b,
-            "m_working" => s.manual.working = b,
-            "m_modified" => s.manual.modified = b,
-            "m_standby" => s.manual.standby = b,
-            "m_low" => s.manual.low_standby = b,
-            _ => {}
+    for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
+        if let Some(i) = BNAMES.iter().position(|&n| n == k && !n.is_empty()) {
+            s.b[i] = v == "1";
+        } else if let Some(i) = NNAMES.iter().position(|&n| n == k) {
+            s.n[i] = v.parse().unwrap_or(NDEFAULT[i]);
         }
     }
     s
@@ -360,15 +477,32 @@ fn save_settings(s: &Settings) {
     if let Some(dir) = p.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    let b = |x: bool| if x { "1" } else { "0" };
-    let _ = fs::write(
-        p,
-        format!(
-            "interval={}\nauto_on={}\nauto_standby={}\nhotkey_on={}\nm_working={}\nm_modified={}\nm_standby={}\nm_low={}\n",
-            s.interval, b(s.auto_on), b(s.auto_standby), b(s.hotkey_on),
-            b(s.manual.working), b(s.manual.modified), b(s.manual.standby), b(s.manual.low_standby),
-        ),
-    );
+    let mut out = String::new();
+    for (n, v) in BNAMES.iter().zip(s.b).filter(|(n, _)| !n.is_empty()) {
+        out += &format!("{n}={}\n", v as u8);
+    }
+    for (n, v) in NNAMES.iter().zip(s.n) {
+        out += &format!("{n}={v}\n");
+    }
+    let _ = fs::write(p, out);
+}
+
+fn log(line: &str) {
+    let mut t = [0u16; 8]; // SYSTEMTIME: year, month, weekday, day, hour, minute, second, ms
+    unsafe { GetLocalTime(&mut t) };
+    let p = settings_path().with_file_name("clean.log");
+    let _ = p.parent().map(fs::create_dir_all);
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{:04}-{:02}-{:02} {:02}:{:02}:{:02}  {line}", t[0], t[1], t[3], t[4], t[5], t[6]);
+    }
+}
+
+fn size_text(bytes: u64) -> String {
+    if bytes >= 1 << 30 {
+        format!("{:.2} GB", bytes as f64 / (1u64 << 30) as f64)
+    } else {
+        format!("{} MB", bytes >> 20)
+    }
 }
 
 // ---------- tray icon ----------
@@ -388,12 +522,25 @@ const DIGITS: [[u8; 5]; 10] = [
 ];
 const ICON_N: usize = 32;
 
-// Memory percentage as solid white digits on a dark square, as a 32x32 BGRA icon.
-fn make_icon(percent: u32) -> isize {
+// The original's tray colours: green normal, orange at the warning level, red at the danger level.
+fn level_color(s: &Settings, percent: u32) -> u32 {
+    if !s.b[B_TRAYBG] {
+        rgb(26, 24, 24)
+    } else if percent >= s.n[N_DANGER] {
+        rgb(0xEC, 0x1C, 0x24)
+    } else if percent >= s.n[N_WARN] {
+        rgb(0xFF, 0x80, 0x40)
+    } else {
+        rgb(0, 0x80, 0x40)
+    }
+}
+
+// Memory percentage as white digits on the level colour, as a 32x32 BGRA icon.
+fn make_icon(percent: u32, bg: u32) -> isize {
     let n = ICON_N;
     let mut px = vec![0u8; n * n * 4];
     for p in px.chunks_exact_mut(4) {
-        p.copy_from_slice(&[26, 24, 24, 255]);
+        p.copy_from_slice(&[(bg >> 16) as u8, (bg >> 8) as u8, bg as u8, 255]);
     }
     let p = percent.min(100);
     let text: Vec<u8> = if p >= 100 { vec![1, 0, 0] } else if p >= 10 { vec![(p / 10) as u8, (p % 10) as u8] } else { vec![p as u8] };
@@ -419,28 +566,48 @@ fn make_icon(percent: u32) -> isize {
     unsafe { CreateIcon(GetModuleHandleW(null()), n as i32, n as i32, 1, 32, and.as_ptr(), px.as_ptr()) }
 }
 
-fn tray(op: u32, percent: u32) {
-    let s = st();
+fn put(dst: &mut [u16], s: &str) {
+    let n = dst.len() - 1;
+    for (d, c) in dst.iter_mut().take(n).zip(s.encode_utf16()) {
+        *d = c;
+    }
+}
+
+fn notify() -> NotifyIcon {
     let mut nd: NotifyIcon = unsafe { zeroed() };
     nd.cb = size_of::<NotifyIcon>() as u32;
-    nd.hwnd = s.hidden;
+    nd.hwnd = st().hidden;
     nd.id = 1;
-    if op != 2 {
-        let icon = make_icon(percent);
-        nd.flags = 7;
-        nd.cb_msg = WM_APP_TRAY;
-        nd.icon = icon;
-        for (d, c) in nd.tip.iter_mut().take(127).zip(format!("Memory in use: {}%", percent).encode_utf16()) {
-            *d = c;
-        }
+    nd
+}
+
+// op: 0 add, 1 modify, 2 delete. p = physical, page file, system cache percent.
+fn tray(op: u32, p: [u32; 3]) {
+    let s = st();
+    let mut nd = notify();
+    if op == 2 {
         unsafe { Shell_NotifyIconW(op, &mut nd) };
-        if s.icon != 0 {
-            unsafe { DestroyIcon(s.icon) };
-        }
-        s.icon = icon;
-    } else {
-        unsafe { Shell_NotifyIconW(op, &mut nd) };
+        return;
     }
+    let icon = make_icon(p[0], level_color(&s.s, p[0]));
+    nd.flags = 7;
+    nd.cb_msg = WM_APP_TRAY;
+    nd.icon = icon;
+    put(&mut nd.tip, &format!("Physical memory: {}%\nPage file: {}%\nSystem cache: {}%", p[0], p[1], p[2]));
+    unsafe { Shell_NotifyIconW(op, &mut nd) };
+    if s.icon != 0 {
+        unsafe { DestroyIcon(s.icon) };
+    }
+    s.icon = icon;
+}
+
+fn balloon(text: &str) {
+    let mut nd = notify();
+    nd.flags = 0x10; // NIF_INFO
+    put(&mut nd.info, text);
+    put(&mut nd.info_title, "Memory Cleaner");
+    nd.info_flags = 1 | if st().s.b[B_SOUND] { 0 } else { 0x10 }; // NIIF_INFO | NIIF_NOSOUND
+    unsafe { Shell_NotifyIconW(1, &mut nd) };
 }
 
 // ---------- state ----------
@@ -449,17 +616,20 @@ struct State {
     s: Settings,
     status: String,
     status_err: bool,
-    last_auto: Instant,
+    last_clean: Instant,
     mid_down: bool,
-    tray_percent: u32,
+    pcts: [u32; 3],
     hidden: isize,
     main: isize,
     icon: isize,
     taskbar_msg: u32,
-    fonts: [isize; 3],
+    fonts: [isize; 4],
     hover: usize,
     tracking: bool,
     sc: f32,
+    page: usize,
+    glass: bool,
+    accent: u32,
 }
 
 static mut ST: Option<State> = None;
@@ -473,46 +643,94 @@ fn trim() {
     unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
 }
 
-fn run_clean(r: Regions) {
-    let before = mem_status().avail_phys;
+fn tray_dirty() {
+    st().pcts = [u32::MAX; 3]; // next tick re-draws the icon
+}
+
+fn apply_hotkey() {
     let s = st();
-    match clean(r) {
-        Ok(()) => {
-            let freed = mem_status().avail_phys.saturating_sub(before);
-            s.status = format!("Memory was released: {:.0} MB freed", freed as f64 / 1_048_576.0);
-            s.status_err = false;
-        }
-        Err(e) => {
-            s.status = e;
-            s.status_err = true;
+    unsafe {
+        UnregisterHotKey(s.hidden, 1);
+        if s.s.b[B_HOTKEY] {
+            RegisterHotKey(s.hidden, 1, 0x4002, 0x70 + s.s.n[N_HK]); // MOD_CONTROL | MOD_NOREPEAT, VK_F1 + n
         }
     }
-    s.last_auto = Instant::now();
+}
+
+fn apply_top() {
+    let s = st();
+    if s.main != 0 {
+        unsafe { SetWindowPos(s.main, if s.s.b[B_TOP] { -1 } else { -2 }, 0, 0, 0, 0, 0x13) }; // NOMOVE | NOSIZE | NOACTIVATE
+    }
+}
+
+// src: "manual", "hotkey", "middle-click" or "auto" (auto skips the freezing lists unless allowed, like the original).
+fn run_clean(mut m: u32, src: &str) {
+    let s = st();
+    if src == "auto" && !s.s.b[B_ASTB] {
+        m &= !MASK_FREEZES;
+    }
+    let before = mem_status().avail_phys;
+    let res = clean(m);
+    let freed = mem_status().avail_phys.saturating_sub(before);
+    s.last_clean = Instant::now();
+    s.status_err = res.is_err();
+    s.status = match &res {
+        Ok(failed) if failed.is_empty() => format!("Memory was released: {} freed", size_text(freed)),
+        Ok(failed) => format!("{} freed; not supported here: {}", size_text(freed), failed.join(", ")),
+        Err(e) => e.clone(),
+    };
+    if res.is_ok() {
+        if s.s.b[B_BALLOON] {
+            balloon(&format!("{}\n\n{}", s.status, region_names(m)));
+        }
+        if s.s.b[B_LOG] {
+            log(&format!("{src}: {} [{}]", s.status, region_names(m)));
+        }
+    }
     if s.main != 0 {
         unsafe { InvalidateRect(s.main, null(), 0) };
     }
 }
 
+// Button and tray menu: ask first when "confirm" is on, like the original.
+fn manual_clean(owner: isize) {
+    let s = st();
+    let m = mask(&s.s);
+    if m == 0 {
+        s.status = "Select at least one region first".into();
+        s.status_err = true;
+        unsafe { InvalidateRect(s.main, null(), 0) };
+        return;
+    }
+    if s.s.b[B_CONFIRM] {
+        let q = w(&format!("Clean these memory regions?\n\n{}", region_names(m).replace(", ", "\n")));
+        if unsafe { MessageBoxW(owner, q.as_ptr(), w("Memory Cleaner").as_ptr(), 0x24) } != 6 {
+            return;
+        }
+    }
+    run_clean(m, "manual");
+}
+
 fn tick() {
     let s = st();
     let down = unsafe { GetAsyncKeyState(VK_MBUTTON) } as u16 & 0x8000 != 0;
-    if down && !s.mid_down && s.s.hotkey_on {
-        run_clean(Regions::DEFAULT);
+    if down && !s.mid_down && s.s.b[B_MID] {
+        run_clean(mask(&s.s), "middle-click");
     }
     s.mid_down = down;
-    if s.s.auto_on && s.last_auto.elapsed() >= Duration::from_secs(s.s.interval as u64 * 60) {
-        let a = s.s.auto_standby;
-        run_clean(Regions { working: true, modified: a, standby: a, low_standby: a });
+    let p = usage().map(|(_, used, total)| pct(used, total));
+    if auto_due(&s.s, p[0], s.last_clean.elapsed().as_secs()) {
+        run_clean(mask(&s.s), "auto");
     }
-    let p = memory_percent();
-    if p != s.tray_percent {
-        s.tray_percent = p;
+    if p != s.pcts {
+        s.pcts = p;
         tray(1, p);
     }
     trim();
 }
 
-// ---------- main window (owner-drawn, created on demand, destroyed on close) ----------
+// ---------- main window: sidebar + glass pages (owner-drawn, created on demand, destroyed on close) ----------
 
 #[repr(C)]
 struct TrackMouse {
@@ -520,6 +738,13 @@ struct TrackMouse {
     flags: u32,
     hwnd: isize,
     hover: u32,
+}
+#[repr(C)]
+struct Margins {
+    l: i32,
+    r: i32,
+    t: i32,
+    b: i32,
 }
 
 #[link(name = "gdi32")]
@@ -530,6 +755,7 @@ extern "system" {
     fn DeleteDC(dc: isize) -> i32;
     fn RoundRect(dc: isize, l: i32, t: i32, r: i32, b: i32, rw: i32, rh: i32) -> i32;
     fn Ellipse(dc: isize, l: i32, t: i32, r: i32, b: i32) -> i32;
+    fn CreatePen(style: i32, width: i32, color: u32) -> isize;
     fn CreateFontW(h: i32, w: i32, esc: i32, ori: i32, weight: i32, it: u32, ul: u32, so: u32, cs: u32, op: u32, cp: u32, q: u32, pf: u32, face: *const u16) -> isize;
 }
 #[link(name = "user32")]
@@ -544,70 +770,115 @@ extern "system" {
 #[link(name = "dwmapi")]
 extern "system" {
     fn DwmSetWindowAttribute(h: isize, attr: u32, v: *const c_void, n: u32) -> i32;
+    fn DwmExtendFrameIntoClientArea(h: isize, m: *const Margins) -> i32;
+    fn DwmGetColorizationColor(c: *mut u32, opaque: *mut i32) -> i32;
 }
 
 const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | g << 8 | b << 16
 }
-const C_BG: u32 = rgb(30, 30, 32);
-const C_CARD: u32 = rgb(44, 46, 52);
-const C_HOVER: u32 = rgb(54, 57, 65);
-const C_TRACK: u32 = rgb(74, 76, 86);
-const C_TEXT: u32 = rgb(230, 230, 230);
-const C_MUTED: u32 = rgb(150, 150, 155);
-const C_ACCENT: u32 = rgb(90, 180, 230);
 
-// Clickable rows: (id, top, height) in 96-dpi units; all span x 12..332.
-const ITEMS: [(usize, i32, i32); 10] = [
-    (1, 262, 36),
-    (2, 346, 26),
-    (3, 372, 26),
-    (4, 398, 26),
-    (5, 424, 26),
-    (6, 478, 26),
-    (7, 504, 26),
-    (8, 530, 26),
-    (9, 556, 26),
-    (10, 582, 26),
+// With the DWM acrylic backdrop, black client pixels are see-through and every other colour is drawn as a tint over the blurred
+// wallpaper, so the "glass" palette is a set of dark tints. Without it (Windows 10) the same roles get solid colours.
+fn tone(glass: u32, flat: u32) -> u32 {
+    if st().glass { glass } else { flat }
+}
+fn c_bg() -> u32 {
+    tone(0, rgb(20, 20, 28))
+}
+fn c_card() -> u32 {
+    tone(rgb(30, 30, 40), rgb(34, 34, 46))
+}
+fn c_hover() -> u32 {
+    tone(rgb(48, 48, 62), rgb(48, 48, 64))
+}
+fn c_track() -> u32 {
+    tone(rgb(66, 66, 84), rgb(64, 64, 84))
+}
+fn c_edge() -> u32 {
+    tone(rgb(78, 78, 98), rgb(58, 58, 76))
+}
+const C_TEXT: u32 = rgb(238, 238, 244);
+const C_MUTED: u32 = rgb(160, 160, 176);
+
+fn mix(c: u32, white: u32) -> u32 {
+    let f = |v: u32| v + (255 - v) * white / 255;
+    rgb(f(c & 255), f(c >> 8 & 255), f(c >> 16 & 255))
+}
+
+// Dark or light text for a given fill.
+fn on(c: u32) -> u32 {
+    if (c & 255) * 3 + (c >> 8 & 255) * 6 + (c >> 16 & 255) > 1400 { rgb(16, 18, 26) } else { rgb(255, 255, 255) }
+}
+
+// Row ids: toggles are the boolean index, steppers ID_N + number index.
+const ID_N: usize = 32;
+const ID_CLEAN: usize = 64;
+const ID_NAV: usize = 100;
+const PAGES: [&str; 6] = ["Dashboard", "Regions", "Auto clean", "Tray icon", "General", "About"];
+const PAGE_ROWS: [&[usize]; 6] = [
+    &[ID_CLEAN],
+    &[0, 1, 7, 4, 3, 2, 6, 5],
+    &[B_ATHRESH, ID_N + N_THR, B_ATIMER, ID_N + N_INT, B_ASTB],
+    &[B_TRAYBG, ID_N + N_WARN, ID_N + N_DANGER],
+    &[B_AUTOSTART, B_MIN, B_TOP, B_CONFIRM, B_BALLOON, B_SOUND, B_LOG, B_MID, B_HOTKEY, ID_N + N_HK],
+    &[],
 ];
+const X0: i32 = 156; // content area, 96-dpi units
+const X1: i32 = 524;
 
 fn label(id: usize) -> &'static str {
     match id {
-        2 => "Working sets",
-        3 => "Modified page list",
-        4 => "Standby list",
-        5 => "Standby list (low priority)",
-        6 => "Clean automatically",
-        7 => "Clean every",
-        8 => "Allow standby lists on auto clean",
-        10 => "Start with Windows",
-        _ => "Middle-click to clean",
+        0..=7 => ["Working set", "System file cache", "Standby list (priority 0)", "Standby list *", "Modified page list *", "Combine memory lists", "Registry cache", "Modified file cache"][id],
+        B_ATHRESH => "Clean when memory use reaches",
+        B_ATIMER => "Clean on a timer",
+        B_ASTB => "Also clean standby/modified lists",
+        B_BALLOON => "Show result notification",
+        B_SOUND => "Notification sound",
+        B_LOG => "Log results to clean.log",
+        B_CONFIRM => "Ask before cleaning",
+        B_TOP => "Always on top",
+        B_MIN => "Start in the tray",
+        B_HOTKEY => "Global hotkey",
+        B_MID => "Middle mouse button cleans",
+        B_TRAYBG => "Colour the icon by memory level",
+        B_AUTOSTART => "Start with Windows",
+        x if x == ID_N + N_INT => "Timer interval",
+        x if x == ID_N + N_THR => "Threshold",
+        x if x == ID_N + N_WARN => "Warning level",
+        x if x == ID_N + N_DANGER => "Danger level",
+        x if x == ID_N + N_HK => "Hotkey",
+        _ => "",
+    }
+}
+
+fn value_text(s: &Settings, id: usize) -> String {
+    let v = s.n[id - ID_N];
+    match id - ID_N {
+        N_INT => if v >= 60 { format!("{} h", v / 60) } else { format!("{v} min") },
+        N_HK => format!("Ctrl+F{}", v + 1),
+        _ => format!("{v}%"),
     }
 }
 
 fn checked(s: &Settings, id: usize) -> bool {
-    match id {
-        2 => s.manual.working,
-        3 => s.manual.modified,
-        4 => s.manual.standby,
-        5 => s.manual.low_standby,
-        6 => s.auto_on,
-        8 => s.auto_standby,
-        10 => autostart_on(),
-        _ => s.hotkey_on,
-    }
+    if id == B_AUTOSTART { autostart_on() } else { s.b[id] }
 }
 
-fn set_flag(s: &mut Settings, id: usize, v: bool) {
-    match id {
-        2 => s.manual.working = v,
-        3 => s.manual.modified = v,
-        4 => s.manual.standby = v,
-        5 => s.manual.low_standby = v,
-        6 => s.auto_on = v,
-        8 => s.auto_standby = v,
-        _ => s.hotkey_on = v,
+// Layout rectangle (96-dpi units: x0, x1, y, h) of a clickable id on the current page.
+fn rect_of(page: usize, id: usize) -> (i32, i32, i32, i32) {
+    if id >= ID_NAV {
+        return (8, 132, 72 + (id - ID_NAV) as i32 * 40, 34);
     }
+    if id == ID_CLEAN {
+        return (X0, X1, 276, 40);
+    }
+    let k = PAGE_ROWS[page].iter().position(|&r| r == id).unwrap_or(0) as i32;
+    (X0, X1, 56 + k * 34, 30)
+}
+
+fn clickables(page: usize) -> impl Iterator<Item = usize> {
+    (0..PAGES.len()).map(|i| ID_NAV + i).chain(PAGE_ROWS[page].iter().copied())
 }
 
 // Scales 96-dpi layout units to device pixels.
@@ -615,13 +886,20 @@ fn d(x: i32) -> i32 {
     (x as f32 * st().sc).round() as i32
 }
 
-unsafe fn rrect(dc: isize, l: i32, t: i32, r: i32, b: i32, rad: i32, col: u32) {
+unsafe fn rrect(dc: isize, l: i32, t: i32, r: i32, b: i32, rad: i32, col: u32, edge: Option<u32>) {
     let br = CreateSolidBrush(col);
-    let (ob, op) = (SelectObject(dc, br), SelectObject(dc, GetStockObject(8)));
+    let pen = match edge {
+        Some(e) => CreatePen(0, 1, e),
+        None => GetStockObject(8),
+    };
+    let (ob, op) = (SelectObject(dc, br), SelectObject(dc, pen));
     RoundRect(dc, d(l), d(t), d(r), d(b), d(rad) * 2, d(rad) * 2);
     SelectObject(dc, op);
     SelectObject(dc, ob);
     DeleteObject(br);
+    if edge.is_some() {
+        DeleteObject(pen);
+    }
 }
 
 unsafe fn circle(dc: isize, l: i32, t: i32, r: i32, b: i32, col: u32) {
@@ -649,7 +927,7 @@ fn gb(b: u64) -> f64 {
 fn paint(hwnd: isize) {
     unsafe {
         let s = st();
-        let [reg, bold, small] = s.fonts;
+        let [reg, bold, small, title] = s.fonts;
         let mut ps: PaintStruct = zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);
         let mut rc = Rect { l: 0, t: 0, r: 0, b: 0 };
@@ -659,57 +937,102 @@ fn paint(hwnd: isize) {
         let bmp = CreateCompatibleBitmap(hdc, rc.r, rc.b);
         let old = SelectObject(dc, bmp);
         SetBkMode(dc, 1);
-        let bg = CreateSolidBrush(C_BG);
+        let bg = CreateSolidBrush(c_bg());
         FillRect(dc, &rc, bg);
         DeleteObject(bg);
 
-        let m = mem_status();
-        let perf = perf_info();
-        let total = m.total_phys.max(1);
-        let ptotal = m.total_page.max(1);
-        let sys = (perf.system_cache as u64).saturating_mul(perf.page_size as u64).min(total);
-        let cards = [
-            ("Physical memory", total.saturating_sub(m.avail_phys), total),
-            ("Virtual memory", ptotal.saturating_sub(m.avail_page), ptotal),
-            ("System working set", sys, total),
-        ];
-        for (i, (title, used, tot)) in cards.iter().enumerate() {
-            let y = 12 + i as i32 * 82;
-            let frac = (*used as f64 / *tot as f64).clamp(0.0, 1.0);
-            let col = if frac > 0.85 { rgb(232, 105, 105) } else if frac > 0.70 { rgb(236, 182, 84) } else { C_ACCENT };
-            rrect(dc, 12, y, 332, y + 76, 8, C_CARD);
-            txt(dc, bold, C_TEXT, 26, y + 8, 220, y + 30, 0, title);
-            txt(dc, bold, col, 220, y + 8, 318, y + 30, 2, &format!("{:.0}%", frac * 100.0));
-            rrect(dc, 26, y + 36, 318, y + 44, 4, C_TRACK);
-            let fw = ((292.0 * frac) as i32).max(if frac > 0.0 { 8 } else { 0 });
-            if fw > 0 {
-                rrect(dc, 26, y + 36, 26 + fw, y + 44, 4, col);
+        let accent = s.accent;
+        // Sidebar.
+        txt(dc, bold, C_TEXT, 20, 18, 136, 40, 0, "Memory Cleaner");
+        txt(dc, small, C_MUTED, 20, 38, 136, 56, 0, concat!("v", env!("CARGO_PKG_VERSION")));
+        for (i, name) in PAGES.iter().enumerate() {
+            let (x0, x1, y, h) = rect_of(s.page, ID_NAV + i);
+            let sel = i == s.page;
+            if sel || s.hover == ID_NAV + i {
+                rrect(dc, x0, y, x1, y + h, 8, if sel { c_card() } else { c_hover() }, if sel { Some(c_edge()) } else { None });
             }
-            txt(dc, small, C_MUTED, 26, y + 50, 318, y + 68, 0,
-                &format!("Used {:.1} GB   ·   Free {:.1} GB   ·   Total {:.1} GB", gb(*used), gb(tot - used), gb(*tot)));
-        }
-
-        // Clean button.
-        rrect(dc, 12, 262, 332, 298, 8, if s.hover == 1 { rgb(125, 203, 246) } else { C_ACCENT });
-        txt(dc, bold, rgb(18, 24, 32), 12, 262, 332, 298, 1, "Clean memory");
-        if !s.status.is_empty() {
-            txt(dc, small, if s.status_err { rgb(240, 120, 120) } else { rgb(130, 214, 140) }, 14, 302, 330, 322, 0, &s.status);
-        }
-
-        txt(dc, small, C_MUTED, 14, 326, 330, 344, 0, "CLEAN REGIONS");
-        txt(dc, small, C_MUTED, 14, 456, 330, 474, 0, "AUTOMATION");
-        for &(id, y, h) in &ITEMS[1..] {
-            if s.hover == id {
-                rrect(dc, 12, y, 332, y + h, 6, C_HOVER);
+            if sel {
+                rrect(dc, x0 + 2, y + 8, x0 + 5, y + h - 8, 1, accent, None);
             }
-            txt(dc, reg, C_TEXT, 24, y, 250, y + h, 0, label(id));
-            if id == 7 {
-                txt(dc, bold, C_ACCENT, 200, y, 320, y + h, 2, &format!("{} min", s.s.interval));
+            txt(dc, if sel { bold } else { reg }, if sel { C_TEXT } else { C_MUTED }, 24, y, x1, y + h, 0, name);
+        }
+        rrect(dc, 140, 16, 141, rc.b * 96 / d(96) - 16, 0, c_edge(), None);
+
+        // Page.
+        let page = s.page;
+        if page != 0 {
+            txt(dc, title, C_TEXT, X0, 10, X1, 46, 0, PAGES[page]);
+        }
+        let note = |y: i32, t: &str| txt(dc, small, C_MUTED, X0 + 4, y, X1, y + 18, 0, t);
+        match page {
+            0 => {
+                for (i, (name, used, total)) in usage().iter().enumerate() {
+                    let y = 16 + i as i32 * 84;
+                    let p = pct(*used, *total);
+                    let col = if i != 0 { accent } else if p >= s.s.n[N_DANGER] { rgb(236, 90, 96) } else if p >= s.s.n[N_WARN] { rgb(255, 160, 80) } else { accent };
+                    rrect(dc, X0, y, X1, y + 76, 10, c_card(), Some(c_edge()));
+                    txt(dc, bold, C_TEXT, X0 + 14, y + 8, X0 + 200, y + 30, 0, name);
+                    txt(dc, bold, col, X1 - 110, y + 8, X1 - 14, y + 30, 2, &format!("{p}%"));
+                    rrect(dc, X0 + 14, y + 36, X1 - 14, y + 44, 4, c_track(), None);
+                    let fw = ((340.0 * p.min(100) as f32 / 100.0) as i32).max(if p > 0 { 8 } else { 0 });
+                    if fw > 0 {
+                        rrect(dc, X0 + 14, y + 36, X0 + 14 + fw, y + 44, 4, col, None);
+                    }
+                    txt(dc, small, C_MUTED, X0 + 14, y + 50, X1 - 14, y + 68, 0, &format!("Used {:.1} GB   ·   Free {:.1} GB   ·   Total {:.1} GB", gb(*used), gb(total - used), gb(*total)));
+                }
+                let (x0, x1, y, h) = rect_of(0, ID_CLEAN);
+                let fill = if s.hover == ID_CLEAN { mix(accent, 60) } else { accent };
+                rrect(dc, x0, y, x1, y + h, 10, fill, None);
+                txt(dc, bold, on(fill), x0, y, x1, y + h, 1, "Clean memory");
+                if !s.status.is_empty() {
+                    txt(dc, small, if s.status_err { rgb(255, 130, 130) } else { rgb(130, 224, 150) }, X0 + 4, 324, X1, 346, 0, &s.status);
+                }
+            }
+            1 => note(332, "* May freeze the system briefly; auto clean skips these."),
+            2 => {
+                note(232, "Threshold clean waits 30 seconds between runs.");
+                note(250, "The timer counts from the last clean of any kind.");
+            }
+            3 => {
+                for (i, (name, p)) in [("Normal", 42), ("Warning", s.s.n[N_WARN]), ("Danger", s.s.n[N_DANGER])].into_iter().enumerate() {
+                    let x = X0 + i as i32 * 124;
+                    let col = level_color(&s.s, p);
+                    rrect(dc, x, 176, x + 120, 236, 10, c_card(), Some(c_edge()));
+                    rrect(dc, x + 10, 186, x + 50, 226, 6, col, None);
+                    txt(dc, bold, rgb(255, 255, 255), x + 10, 186, x + 50, 226, 1, &format!("{p}"));
+                    txt(dc, small, C_MUTED, x + 56, 186, x + 118, 226, 0, name);
+                }
+                note(244, "Shows physical memory in use. Hover for page file and cache.");
+            }
+            5 => {
+                let lines = [
+                    ("Memory Cleaner", true),
+                    ("A Rust rebuild of Mem Reduct by Henry++.", false),
+                    ("github.com/RocGod/memreduct-rs", false),
+                    ("", false),
+                    ("Command line", true),
+                    ("-clean        clean the saved regions", false),
+                    ("-clean:full   clean every region", false),
+                    ("-minimized    start in the tray", false),
+                    ("-help         show this list", false),
+                ];
+                for (i, (t, b)) in lines.iter().enumerate() {
+                    txt(dc, if *b { bold } else { reg }, if *b { C_TEXT } else { C_MUTED }, X0 + 4, 60 + i as i32 * 26, X1, 82 + i as i32 * 26, 0, t);
+                }
+            }
+            _ => {}
+        }
+        for &id in PAGE_ROWS[page].iter().filter(|&&id| id != ID_CLEAN) {
+            let (x0, x1, y, h) = rect_of(page, id);
+            rrect(dc, x0, y, x1, y + h, 8, if s.hover == id { c_hover() } else { c_card() }, Some(c_edge()));
+            txt(dc, reg, C_TEXT, x0 + 14, y, x1 - 130, y + h, 0, label(id));
+            if id >= ID_N {
+                txt(dc, bold, accent, x1 - 130, y, x1 - 14, y + h, 2, &value_text(&s.s, id));
             } else {
                 let on = checked(&s.s, id);
-                rrect(dc, 284, y + 5, 320, y + 21, 8, if on { C_ACCENT } else { C_TRACK });
-                let kx = if on { 306 } else { 286 };
-                circle(dc, kx, y + 7, kx + 12, y + 19, rgb(255, 255, 255));
+                rrect(dc, x1 - 50, y + 7, x1 - 14, y + 23, 8, if on { accent } else { c_track() }, None);
+                let kx = if on { x1 - 28 } else { x1 - 48 };
+                circle(dc, kx, y + 9, kx + 12, y + 21, rgb(255, 255, 255));
             }
         }
 
@@ -723,45 +1046,46 @@ fn paint(hwnd: isize) {
 
 fn hit(lp: isize) -> usize {
     let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
-    for &(id, t, h) in &ITEMS {
-        if x >= d(12) && x < d(332) && y >= d(t) && y < d(t + h) {
-            return id;
-        }
-    }
-    0
+    let page = st().page;
+    clickables(page)
+        .find(|&id| {
+            let (x0, x1, t, h) = rect_of(page, id);
+            x >= d(x0) && x < d(x1) && y >= d(t) && y < d(t + h)
+        })
+        .unwrap_or(0)
 }
 
 fn click(id: usize, hwnd: isize) {
     let s = st();
     match id {
-        1 => {
-            let r = s.s.manual;
-            run_clean(r);
-            return;
-        }
-        7 => {
-            const STEPS: [u32; 9] = [1, 5, 10, 15, 30, 60, 120, 360, 1440];
-            s.s.interval = *STEPS.iter().find(|&&v| v > s.s.interval).unwrap_or(&1);
-        }
-        10 => {
-            set_autostart(!autostart_on());
+        ID_CLEAN => return manual_clean(hwnd),
+        ID_NAV.. => {
+            s.page = id - ID_NAV;
+            s.hover = 0;
             unsafe { InvalidateRect(hwnd, null(), 0) };
             return;
         }
-        2..=6 | 8 | 9 => {
-            let on = !checked(&s.s, id);
-            let had = s.s.manual.standby || s.s.manual.low_standby || s.s.auto_standby;
-            set_flag(&mut s.s, id, on);
-            if on && !had && matches!(id, 4 | 5 | 8) {
+        B_AUTOSTART => set_autostart(!autostart_on()),
+        ID_N.. => {
+            let (i, steps) = (id - ID_N, STEPS[id - ID_N]);
+            s.s.n[i] = *steps.iter().find(|&&v| v > s.s.n[i]).unwrap_or(&steps[0]);
+        }
+        _ => {
+            let on = !s.s.b[id];
+            let had = s.s.b[B_STB] || s.s.b[B_MOD] || s.s.b[B_ASTB];
+            s.s.b[id] = on;
+            if on && !had && matches!(id, B_STB | B_MOD | B_ASTB) {
                 let ask = w("Cleaning the standby and modified lists can freeze the computer for about a minute. Keep it on?");
                 if unsafe { MessageBoxW(hwnd, ask.as_ptr(), w("Standby list").as_ptr(), 0x34) } != 6 {
-                    set_flag(&mut s.s, id, false);
+                    s.s.b[id] = false;
                 }
             }
         }
-        _ => return,
     }
     save_settings(&s.s);
+    tray_dirty();
+    apply_hotkey();
+    apply_top();
     unsafe { InvalidateRect(hwnd, null(), 0) };
 }
 
@@ -778,17 +1102,23 @@ fn show_main() {
             return;
         }
         let style = 0x00C0_0000 | 0x8_0000 | 0x2_0000; // caption, system menu, minimize button
-        let mut rc = Rect { l: 0, t: 0, r: d(344), b: d(616) };
+        let mut rc = Rect { l: 0, t: 0, r: d(540), b: d(440) };
         AdjustWindowRect(&mut rc, style, 0);
         let hw = CreateWindowExW(0, w(CLASS).as_ptr(), w("Memory Cleaner").as_ptr(), style, 0x8000_0000u32 as i32, 0x8000_0000u32 as i32, rc.r - rc.l, rc.b - rc.t, 0, 0, GetModuleHandleW(null()), null());
         s.main = hw;
-        s.fonts = [font(14, 400), font(14, 700), font(12, 400)];
-        // Dark title bar (attr 20) in the window's background colour (attr 35, Windows 11).
-        DwmSetWindowAttribute(hw, 20, &1i32 as *const i32 as *const c_void, 4);
-        DwmSetWindowAttribute(hw, 35, &C_BG as *const u32 as *const c_void, 4);
+        s.fonts = [font(14, 400), font(14, 700), font(12, 400), font(22, 600)];
+        DwmSetWindowAttribute(hw, 20, &1i32 as *const i32 as *const c_void, 4); // dark title bar
+        // Acrylic backdrop (attr 38 = 3) is Windows 11 22H2+; the call fails elsewhere and the flat palette is used.
+        s.glass = DwmSetWindowAttribute(hw, 38, &3i32 as *const i32 as *const c_void, 4) == 0;
+        if s.glass {
+            DwmExtendFrameIntoClientArea(hw, &Margins { l: -1, r: -1, t: -1, b: -1 });
+        } else {
+            DwmSetWindowAttribute(hw, 35, &c_bg() as *const u32 as *const c_void, 4);
+        }
         SetTimer(hw, 2, 1000, null());
         ShowWindow(hw, 5);
         SetForegroundWindow(hw);
+        apply_top();
     }
 }
 
@@ -802,6 +1132,7 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wp: usize, lp: isize) -
     if hwnd == s.hidden {
         match msg {
             0x113 => tick(), // WM_TIMER
+            0x312 => run_clean(mask(&s.s), "hotkey"), // WM_HOTKEY
             WM_APP_TRAY => match (lp as u32) & 0xFFFF {
                 0x202 => {
                     show_main();
@@ -819,13 +1150,10 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wp: usize, lp: isize) -
                     DestroyMenu(menu);
                     match cmd {
                         101 => show_main(),
-                        102 => {
-                            let r = s.s.manual;
-                            run_clean(r);
-                        }
+                        102 => manual_clean(0),
                         104 => set_autostart(!autostart_on()),
                         103 => {
-                            tray(2, 0);
+                            tray(2, [0; 3]);
                             PostQuitMessage(0);
                         }
                         _ => {}
@@ -834,7 +1162,7 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wp: usize, lp: isize) -
                 }
                 _ => {}
             },
-            _ if msg == s.taskbar_msg => tray(0, s.tray_percent), // explorer restarted
+            _ if msg == s.taskbar_msg => tray(0, s.pcts), // explorer restarted
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
         return 0;
@@ -898,15 +1226,34 @@ fn relaunch_elevated(args: &[String]) -> bool {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let has = |f: &str| args.iter().any(|a| a == f);
 
-    // Command line, like the original: -clean (default regions) and -clean:full (all regions).
-    if args.iter().any(|a| a == "-clean" || a == "-clean:full") {
-        let _ = clean(if args.iter().any(|a| a == "-clean:full") { Regions::FULL } else { Regions::DEFAULT });
+    if has("-help") || has("-?") || has("/?") {
+        let t = w("Memory Cleaner\n\n-clean\tclean the saved regions\n-clean:full\tclean every region\n-minimized\tstart in the tray\n-help\tshow this list");
+        unsafe { MessageBoxW(0, t.as_ptr(), w("Memory Cleaner").as_ptr(), 0x40) };
+        return;
+    }
+    // Headless clean, like the original: -clean (saved regions) and -clean:full (all regions).
+    if has("-clean") || has("-clean:full") {
+        if relaunch_elevated(&args) {
+            return;
+        }
+        let s = load_settings();
+        let m = if has("-clean:full") { 0xFF } else { mask(&s) };
+        let out = match clean(m) {
+            Ok(f) if f.is_empty() => "ok".to_string(),
+            Ok(f) => format!("not supported here: {}", f.join(", ")),
+            Err(e) => e,
+        };
+        if s.b[B_LOG] {
+            log(&format!("cli: {out} [{}]", region_names(m)));
+        }
         return;
     }
     if relaunch_elevated(&args) {
         return;
     }
+    let minimized = has("-minimized");
     drop(args);
 
     unsafe {
@@ -934,31 +1281,73 @@ fn main() {
             class: class.as_ptr(),
         };
         RegisterClassW(&wc);
+        let (mut col, mut opaque) = (0u32, 0i32);
+        DwmGetColorizationColor(&mut col, &mut opaque);
+        let (r, g, b) = (col >> 16 & 255, col >> 8 & 255, col & 255);
+        // Windows accent colour, lightened for a dark UI; a neutral (grey) accent falls back to the glass theme's purple.
+        let accent = if r.max(g).max(b) - r.min(g).min(b) < 40 { rgb(157, 123, 255) } else { mix(rgb(r, g, b), 70) };
         ST = Some(State {
             s: load_settings(),
             status: String::new(),
             status_err: false,
-            last_auto: Instant::now(),
+            last_clean: Instant::now(),
             mid_down: false,
-            tray_percent: memory_percent(),
+            pcts: usage().map(|(_, used, total)| pct(used, total)),
             hidden: 0,
             main: 0,
             icon: LoadIconW(inst, 1 as *const u16),
             taskbar_msg: RegisterWindowMessageW(w("TaskbarCreated").as_ptr()),
-            fonts: [0; 3],
+            fonts: [0; 4],
             hover: 0,
             tracking: false,
             sc: GetDpiForSystem() as f32 / 96.0,
+            page: 0,
+            glass: false,
+            accent,
         });
         let hidden = CreateWindowExW(0, class.as_ptr(), w("Memory Cleaner tray").as_ptr(), 0, 0, 0, 0, 0, 0, 0, inst, null());
         st().hidden = hidden;
-        tray(0, st().tray_percent);
+        tray(0, st().pcts);
+        apply_hotkey();
         SetTimer(hidden, 1, 1000, null());
+        if !minimized && !st().s.b[B_MIN] {
+            show_main();
+        }
         trim();
         let mut m: Msg = zeroed();
         while GetMessageW(&mut m, 0, 0, 0) > 0 {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_clean_rules() {
+        let mut s = Settings::default();
+        assert!(!auto_due(&s, 99, 99_999), "both triggers off");
+        s.b[B_ATHRESH] = true;
+        assert!(auto_due(&s, 90, 30) && !auto_due(&s, 89, 999) && !auto_due(&s, 99, 29), "threshold + 30 s cooldown");
+        s.b[B_ATHRESH] = false;
+        s.b[B_ATIMER] = true; // default 30 min
+        assert!(!auto_due(&s, 0, 1799) && auto_due(&s, 0, 1800), "timer");
+    }
+
+    #[test]
+    fn tray_levels() {
+        let s = Settings::default();
+        assert_eq!(level_color(&s, 69), rgb(0, 0x80, 0x40));
+        assert_eq!(level_color(&s, 70), rgb(0xFF, 0x80, 0x40));
+        assert_eq!(level_color(&s, 90), rgb(0xEC, 0x1C, 0x24));
+    }
+
+    #[test]
+    fn default_regions_match_the_original() {
+        assert_eq!(mask(&Settings::default()), 0xE7);
+        assert_eq!(region_names(MASK_FREEZES), "Standby list, Modified page list");
     }
 }
