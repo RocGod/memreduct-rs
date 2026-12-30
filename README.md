@@ -26,7 +26,7 @@ Windows may show a SmartScreen warning because the exe is unsigned. Choose **Mor
 - Tray icon shows the percentage and turns orange at the warning level and red at the danger level; the tooltip shows all three usages
 - Result notification (with optional sound), confirmation prompt, log file (`clean.log`), always on top, start in the tray
 - Global hotkey (Ctrl+F1 to F12), middle-click to clean, start with Windows, single-instance protection
-- Automatic updates: checks GitHub releases at start and every 24 hours, downloads the new `memreduct-rs.exe`, swaps it in and restarts (turn off under General, or use **Check for updates** on the About page)
+- Updates: checks GitHub releases at start and every 24 hours (optional, under General), asks before installing, then downloads the new `memreduct-rs.exe`, swaps it in and restarts. Declining remembers that version; **Check for updates** on the About page always asks
 - Command line: `-clean`, `-clean:full`, `-minimized`, `-help`
 - Settings saved to `%APPDATA%\memreduct-rs\settings.txt`
 

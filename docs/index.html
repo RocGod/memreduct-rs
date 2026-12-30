@@ -55,7 +55,7 @@ footer{margin-top:3rem;color:#969699;font-size:.9rem}
 <li>Result notification, confirmation prompt, log file, always on top, start in the tray</li>
 <li>Global hotkey (Ctrl+F1 to F12) and middle-click to clean</li>
 <li>Start with Windows, and single instance: launching it twice just shows the running window</li>
-<li><b>Automatic updates</b> from GitHub releases: no need to download the installer again</li>
+<li><b>In-app updates</b> from GitHub releases: it asks first, then updates itself without a new installer download</li>
 </ul>
 
 <p style="text-align:center">
@@ -70,7 +70,7 @@ footer{margin-top:3rem;color:#969699;font-size:.9rem}
 <p><b>Is it free?</b> Yes, open source under GPL-3.0.</p>
 <p><b>Is it related to Mem Reduct?</b> It is a from-scratch Rust rebuild inspired by <a href="https://github.com/henrypp/memreduct">Mem Reduct</a> by Henry++. Full credit to the original app and its author.</p>
 <p><b>Command line?</b> <code>memreduct-rs.exe -clean</code> cleans and exits; <code>-clean:full</code> cleans all regions; <code>-minimized</code> starts in the tray; <code>-help</code> lists the options.</p>
-<p><b>How do updates work?</b> The app checks GitHub releases at start and every 24 hours, downloads the new <code>memreduct-rs.exe</code>, replaces itself and restarts. You can turn it off under General, or press <b>Check for updates</b> on the About page.</p>
+<p><b>How do updates work?</b> The app can check GitHub releases at start and every 24 hours (a setting under General). When a newer version exists it asks you first; if you say yes it downloads the new <code>memreduct-rs.exe</code>, replaces itself and restarts, and if you say no it leaves things alone. You can also press <b>Check for updates</b> on the About page.</p>
 
 <footer>
 <a href="https://github.com/RocGod/memreduct-rs">Source code on GitHub</a> · <a href="https://github.com/RocGod/memreduct-rs/releases">All releases</a>

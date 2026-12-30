@@ -451,11 +451,12 @@ const STEPS: [&[u32]; NN] = [
 struct Settings {
     b: [bool; NB],
     n: [u32; NN],
+    skip: String, // release tag the user declined; automatic checks do not ask about it again
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { b: BDEFAULT, n: NDEFAULT }
+        Settings { b: BDEFAULT, n: NDEFAULT, skip: String::new() }
     }
 }
 
@@ -480,6 +481,8 @@ fn load_settings() -> Settings {
             s.b[i] = v == "1";
         } else if let Some(i) = NNAMES.iter().position(|&n| n == k) {
             s.n[i] = v.parse().unwrap_or(NDEFAULT[i]);
+        } else if k == "skip" {
+            s.skip = v.to_string();
         }
     }
     s
@@ -497,6 +500,7 @@ fn save_settings(s: &Settings) {
     for (n, v) in NNAMES.iter().zip(s.n) {
         out += &format!("{n}={v}\n");
     }
+    out += &format!("skip={}\n", s.skip);
     let _ = fs::write(p, out);
 }
 
@@ -587,8 +591,11 @@ fn newer(tag: &str, current: &str) -> bool {
     parse(tag) > parse(current)
 }
 
-// Returns (0 up to date, 1 installed, 2 failed) and the message to show.
-fn update_job() -> (usize, String) {
+// A newer release found by the last check: (tag, download url of memreduct-rs.exe).
+static FOUND: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+
+// Job result codes posted to the tray window: 0 up to date, 1 installed, 2 failed, 3 update available (message = tag).
+fn check_job() -> (usize, String) {
     let body = match http_get(&format!("https://api.github.com/repos/{REPO}/releases/latest")) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(404) => return (0, "No releases published yet".into()),
@@ -602,7 +609,13 @@ fn update_job() -> (usize, String) {
     let Some(url) = json_strs(&body, "browser_download_url").into_iter().find(|u| u.ends_with("/memreduct-rs.exe")) else {
         return (2, format!("{tag} has no memreduct-rs.exe attached"));
     };
-    let Ok(bytes) = http_get(url) else { return (2, "Download failed".into()) };
+    *FOUND.lock().unwrap() = (tag.to_string(), url.to_string());
+    (3, tag.to_string())
+}
+
+fn install_job() -> (usize, String) {
+    let (tag, url) = FOUND.lock().unwrap().clone();
+    let Ok(bytes) = http_get(&url) else { return (2, "Download failed".into()) };
     if bytes.len() < 100_000 || !bytes.starts_with(b"MZ") {
         return (2, "Downloaded file is not a valid program".into());
     }
@@ -621,20 +634,64 @@ fn update_job() -> (usize, String) {
     if done { (1, format!("Updated to {tag}")) } else { (2, "Could not replace the program file".into()) }
 }
 
-fn start_update() {
+// Runs a job on a thread and posts its result to the tray window. `upd_busy` stays set until the whole check/ask/install cycle ends.
+fn spawn_job(job: fn() -> (usize, String)) {
+    let hidden = st().hidden;
+    std::thread::spawn(move || {
+        let (code, msg) = job();
+        *UPD_MSG.lock().unwrap() = msg;
+        unsafe { PostMessageW(hidden, WM_APP_UPDATE, code, 0) };
+    });
+}
+
+// manual = the Check for updates button (always asks); automatic checks stay quiet about versions the user already declined.
+fn start_update(manual: bool) {
     let s = st();
     if s.upd_busy {
         return;
     }
     s.upd_busy = true;
+    s.upd_manual = manual;
     s.last_upd = Some(Instant::now());
     s.upd_status = "Checking for updates…".into();
-    let hidden = s.hidden;
-    std::thread::spawn(move || {
-        let (code, msg) = update_job();
-        *UPD_MSG.lock().unwrap() = msg;
-        unsafe { PostMessageW(hidden, WM_APP_UPDATE, code, 0) };
-    });
+    spawn_job(check_job);
+}
+
+// Result of the check job. Asks before downloading anything.
+fn update_result(code: usize, msg: String) {
+    let s = st();
+    s.upd_status = msg.clone();
+    if code == 3 {
+        if !s.upd_manual && s.s.skip == msg {
+            s.upd_busy = false;
+            s.upd_status = format!("Update {msg} is available (skipped)");
+        } else {
+            let q = w(&format!("Version {msg} is available (you have v{}).\n\nUpdate now? The program will restart.", env!("CARGO_PKG_VERSION")));
+            // MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST: shown even when only the tray icon is visible
+            if unsafe { MessageBoxW(0, q.as_ptr(), w("Memory Cleaner").as_ptr(), 0x24 | 0x1_0000 | 0x4_0000) } == 6 {
+                s.upd_status = "Downloading the update…".into();
+                spawn_job(install_job);
+            } else {
+                s.upd_busy = false;
+                s.upd_status = format!("Update {msg} is available; not installed");
+                if !s.upd_manual {
+                    s.s.skip = msg;
+                    save_settings(&s.s);
+                }
+            }
+        }
+    } else {
+        s.upd_busy = false;
+        if code == 2 {
+            s.last_upd = Instant::now().checked_sub(Duration::from_secs(82_800)); // retry in an hour
+        }
+    }
+    if s.main != 0 {
+        unsafe { InvalidateRect(s.main, null(), 0) };
+    }
+    if code == 1 {
+        restart();
+    }
 }
 
 // The new exe is already in place: start it (it is elevated like us, so no UAC) after releasing the single-instance mutex.
@@ -773,6 +830,7 @@ struct State {
     page: usize,
     accent: u32,
     upd_busy: bool,
+    upd_manual: bool,
     upd_status: String,
     last_upd: Option<Instant>,
 }
@@ -869,7 +927,7 @@ fn tick() {
         run_clean(mask(&s.s), "auto");
     }
     if s.s.b[B_AUTOUPD] && !s.upd_busy && s.last_upd.map_or(true, |t| t.elapsed().as_secs() >= 86_400) {
-        start_update();
+        start_update(false);
     }
     if p != s.pcts {
         s.pcts = p;
@@ -967,7 +1025,7 @@ fn label(id: usize) -> &'static str {
         B_MID => "Middle mouse button cleans",
         B_TRAYBG => "Colour the icon by memory level",
         B_AUTOSTART => "Start with Windows",
-        B_AUTOUPD => "Update automatically",
+        B_AUTOUPD => "Check for updates automatically",
         x if x == ID_N + N_INT => "Timer interval",
         x if x == ID_N + N_THR => "Threshold",
         x if x == ID_N + N_WARN => "Warning level",
@@ -1246,7 +1304,7 @@ fn click(id: usize, hwnd: isize) {
     match id {
         ID_CLEAN => return manual_clean(hwnd),
         ID_UPD => {
-            start_update();
+            start_update(true);
             unsafe { InvalidateRect(hwnd, null(), 0) };
             return;
         }
@@ -1319,19 +1377,7 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wp: usize, lp: isize) -
         match msg {
             0x113 => tick(), // WM_TIMER
             0x312 => run_clean(mask(&s.s), "hotkey"), // WM_HOTKEY
-            WM_APP_UPDATE => {
-                s.upd_busy = false;
-                s.upd_status = UPD_MSG.lock().unwrap().clone();
-                if wp == 2 {
-                    s.last_upd = Instant::now().checked_sub(Duration::from_secs(82_800)); // retry in an hour
-                }
-                if s.main != 0 {
-                    InvalidateRect(s.main, null(), 0);
-                }
-                if wp == 1 {
-                    restart();
-                }
-            }
+            WM_APP_UPDATE => update_result(wp, UPD_MSG.lock().unwrap().clone()),
             WM_APP_TRAY => match (lp as u32) & 0xFFFF {
                 0x202 => {
                     show_main();
@@ -1506,6 +1552,7 @@ fn main() {
             page: 0,
             accent,
             upd_busy: false,
+            upd_manual: false,
             upd_status: String::new(),
             last_upd: None,
         });
