@@ -19,7 +19,7 @@ Windows may show a SmartScreen warning because the exe is unsigned. Choose **Mor
 
 ## Features
 
-- Sidebar window (Dashboard, Regions, Auto clean, Tray icon, General, About) with a glass look: acrylic backdrop on Windows 11, flat tints on Windows 10, accent colour taken from Windows
+- Sidebar window (Dashboard, Regions, Auto clean, Tray icon, General, About) in a dark theme with the Windows accent colour
 - Live physical memory, page file and system cache usage with a one-click **Clean memory** button
 - The same eight regions as Mem Reduct: working set, system file cache, modified file cache, modified page list, standby list, standby list (priority 0), registry cache, combine memory lists
 - Auto clean when memory use reaches a threshold (default 90%, 30 s cooldown) and/or on a timer (1 minute to 24 hours); standby/modified lists are skipped unless allowed

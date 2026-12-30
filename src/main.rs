@@ -2,7 +2,6 @@
 
 // Memory Cleaner: a Rust rebuild of the memory-list cleaning features, on raw Win32 (no GUI crates)
 // so the idle footprint stays tiny. Numbers and rules come from app/MECHANICS.md.
-// ponytail: no true blur (GDI can't do per-pixel alpha); "glass" is AlphaBlend tints over a gradient. Dark theme only.
 // ponytail: tray icon transparency/antialiasing options from the original are not implemented; tooltip refreshes only when the % changes.
 
 use std::{
@@ -628,7 +627,6 @@ struct State {
     tracking: bool,
     sc: f32,
     page: usize,
-    glass: bool,
     accent: u32,
 }
 
@@ -730,7 +728,7 @@ fn tick() {
     trim();
 }
 
-// ---------- main window: sidebar + glass pages (owner-drawn, created on demand, destroyed on close) ----------
+// ---------- main window: sidebar + pages (owner-drawn, created on demand, destroyed on close) ----------
 
 #[repr(C)]
 struct TrackMouse {
@@ -738,13 +736,6 @@ struct TrackMouse {
     flags: u32,
     hwnd: isize,
     hover: u32,
-}
-#[repr(C)]
-struct Margins {
-    l: i32,
-    r: i32,
-    t: i32,
-    b: i32,
 }
 
 #[link(name = "gdi32")]
@@ -770,7 +761,6 @@ extern "system" {
 #[link(name = "dwmapi")]
 extern "system" {
     fn DwmSetWindowAttribute(h: isize, attr: u32, v: *const c_void, n: u32) -> i32;
-    fn DwmExtendFrameIntoClientArea(h: isize, m: *const Margins) -> i32;
     fn DwmGetColorizationColor(c: *mut u32, opaque: *mut i32) -> i32;
 }
 
@@ -778,26 +768,12 @@ const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | g << 8 | b << 16
 }
 
-// With the DWM acrylic backdrop, black client pixels are see-through and every other colour is drawn as a tint over the blurred
-// wallpaper, so the "glass" palette is a set of dark tints. Without it (Windows 10) the same roles get solid colours.
-fn tone(glass: u32, flat: u32) -> u32 {
-    if st().glass { glass } else { flat }
-}
-fn c_bg() -> u32 {
-    tone(0, rgb(20, 20, 28))
-}
-fn c_card() -> u32 {
-    tone(rgb(30, 30, 40), rgb(34, 34, 46))
-}
-fn c_hover() -> u32 {
-    tone(rgb(48, 48, 62), rgb(48, 48, 64))
-}
-fn c_track() -> u32 {
-    tone(rgb(66, 66, 84), rgb(64, 64, 84))
-}
-fn c_edge() -> u32 {
-    tone(rgb(78, 78, 98), rgb(58, 58, 76))
-}
+// ponytail: opaque palette. An acrylic backdrop made GDI content blur/vanish on some setups (GDI writes zero alpha).
+const C_BG: u32 = rgb(20, 20, 30);
+const C_CARD: u32 = rgb(38, 40, 62);
+const C_HOVER: u32 = rgb(52, 55, 84);
+const C_TRACK: u32 = rgb(70, 72, 100);
+const C_EDGE: u32 = rgb(66, 70, 104);
 const C_TEXT: u32 = rgb(238, 238, 244);
 const C_MUTED: u32 = rgb(160, 160, 176);
 
@@ -937,7 +913,7 @@ fn paint(hwnd: isize) {
         let bmp = CreateCompatibleBitmap(hdc, rc.r, rc.b);
         let old = SelectObject(dc, bmp);
         SetBkMode(dc, 1);
-        let bg = CreateSolidBrush(c_bg());
+        let bg = CreateSolidBrush(C_BG);
         FillRect(dc, &rc, bg);
         DeleteObject(bg);
 
@@ -949,14 +925,14 @@ fn paint(hwnd: isize) {
             let (x0, x1, y, h) = rect_of(s.page, ID_NAV + i);
             let sel = i == s.page;
             if sel || s.hover == ID_NAV + i {
-                rrect(dc, x0, y, x1, y + h, 8, if sel { c_card() } else { c_hover() }, if sel { Some(c_edge()) } else { None });
+                rrect(dc, x0, y, x1, y + h, 8, if sel { C_CARD } else { C_HOVER }, if sel { Some(C_EDGE) } else { None });
             }
             if sel {
                 rrect(dc, x0 + 2, y + 8, x0 + 5, y + h - 8, 1, accent, None);
             }
             txt(dc, if sel { bold } else { reg }, if sel { C_TEXT } else { C_MUTED }, 24, y, x1, y + h, 0, name);
         }
-        rrect(dc, 140, 16, 141, rc.b * 96 / d(96) - 16, 0, c_edge(), None);
+        rrect(dc, 140, 16, 141, rc.b * 96 / d(96) - 16, 0, C_EDGE, None);
 
         // Page.
         let page = s.page;
@@ -970,10 +946,10 @@ fn paint(hwnd: isize) {
                     let y = 16 + i as i32 * 84;
                     let p = pct(*used, *total);
                     let col = if i != 0 { accent } else if p >= s.s.n[N_DANGER] { rgb(236, 90, 96) } else if p >= s.s.n[N_WARN] { rgb(255, 160, 80) } else { accent };
-                    rrect(dc, X0, y, X1, y + 76, 10, c_card(), Some(c_edge()));
+                    rrect(dc, X0, y, X1, y + 76, 10, C_CARD, Some(C_EDGE));
                     txt(dc, bold, C_TEXT, X0 + 14, y + 8, X0 + 200, y + 30, 0, name);
                     txt(dc, bold, col, X1 - 110, y + 8, X1 - 14, y + 30, 2, &format!("{p}%"));
-                    rrect(dc, X0 + 14, y + 36, X1 - 14, y + 44, 4, c_track(), None);
+                    rrect(dc, X0 + 14, y + 36, X1 - 14, y + 44, 4, C_TRACK, None);
                     let fw = ((340.0 * p.min(100) as f32 / 100.0) as i32).max(if p > 0 { 8 } else { 0 });
                     if fw > 0 {
                         rrect(dc, X0 + 14, y + 36, X0 + 14 + fw, y + 44, 4, col, None);
@@ -997,7 +973,7 @@ fn paint(hwnd: isize) {
                 for (i, (name, p)) in [("Normal", 42), ("Warning", s.s.n[N_WARN]), ("Danger", s.s.n[N_DANGER])].into_iter().enumerate() {
                     let x = X0 + i as i32 * 124;
                     let col = level_color(&s.s, p);
-                    rrect(dc, x, 176, x + 120, 236, 10, c_card(), Some(c_edge()));
+                    rrect(dc, x, 176, x + 120, 236, 10, C_CARD, Some(C_EDGE));
                     rrect(dc, x + 10, 186, x + 50, 226, 6, col, None);
                     txt(dc, bold, rgb(255, 255, 255), x + 10, 186, x + 50, 226, 1, &format!("{p}"));
                     txt(dc, small, C_MUTED, x + 56, 186, x + 118, 226, 0, name);
@@ -1024,13 +1000,13 @@ fn paint(hwnd: isize) {
         }
         for &id in PAGE_ROWS[page].iter().filter(|&&id| id != ID_CLEAN) {
             let (x0, x1, y, h) = rect_of(page, id);
-            rrect(dc, x0, y, x1, y + h, 8, if s.hover == id { c_hover() } else { c_card() }, Some(c_edge()));
+            rrect(dc, x0, y, x1, y + h, 8, if s.hover == id { C_HOVER } else { C_CARD }, Some(C_EDGE));
             txt(dc, reg, C_TEXT, x0 + 14, y, x1 - 130, y + h, 0, label(id));
             if id >= ID_N {
                 txt(dc, bold, accent, x1 - 130, y, x1 - 14, y + h, 2, &value_text(&s.s, id));
             } else {
                 let on = checked(&s.s, id);
-                rrect(dc, x1 - 50, y + 7, x1 - 14, y + 23, 8, if on { accent } else { c_track() }, None);
+                rrect(dc, x1 - 50, y + 7, x1 - 14, y + 23, 8, if on { accent } else { C_TRACK }, None);
                 let kx = if on { x1 - 28 } else { x1 - 48 };
                 circle(dc, kx, y + 9, kx + 12, y + 21, rgb(255, 255, 255));
             }
@@ -1108,13 +1084,7 @@ fn show_main() {
         s.main = hw;
         s.fonts = [font(14, 400), font(14, 700), font(12, 400), font(22, 600)];
         DwmSetWindowAttribute(hw, 20, &1i32 as *const i32 as *const c_void, 4); // dark title bar
-        // Acrylic backdrop (attr 38 = 3) is Windows 11 22H2+; the call fails elsewhere and the flat palette is used.
-        s.glass = DwmSetWindowAttribute(hw, 38, &3i32 as *const i32 as *const c_void, 4) == 0;
-        if s.glass {
-            DwmExtendFrameIntoClientArea(hw, &Margins { l: -1, r: -1, t: -1, b: -1 });
-        } else {
-            DwmSetWindowAttribute(hw, 35, &c_bg() as *const u32 as *const c_void, 4);
-        }
+        DwmSetWindowAttribute(hw, 35, &C_BG as *const u32 as *const c_void, 4); // title bar colour (Windows 11)
         SetTimer(hw, 2, 1000, null());
         ShowWindow(hw, 5);
         SetForegroundWindow(hw);
@@ -1284,7 +1254,7 @@ fn main() {
         let (mut col, mut opaque) = (0u32, 0i32);
         DwmGetColorizationColor(&mut col, &mut opaque);
         let (r, g, b) = (col >> 16 & 255, col >> 8 & 255, col & 255);
-        // Windows accent colour, lightened for a dark UI; a neutral (grey) accent falls back to the glass theme's purple.
+        // Windows accent colour, lightened for a dark UI; a neutral (grey) accent falls back to purple.
         let accent = if r.max(g).max(b) - r.min(g).min(b) < 40 { rgb(157, 123, 255) } else { mix(rgb(r, g, b), 70) };
         ST = Some(State {
             s: load_settings(),
@@ -1302,7 +1272,6 @@ fn main() {
             tracking: false,
             sc: GetDpiForSystem() as f32 / 96.0,
             page: 0,
-            glass: false,
             accent,
         });
         let hidden = CreateWindowExW(0, class.as_ptr(), w("Memory Cleaner tray").as_ptr(), 0, 0, 0, 0, 0, 0, 0, inst, null());
