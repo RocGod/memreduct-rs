@@ -27,6 +27,7 @@ Windows may show a SmartScreen warning because the exe is unsigned. Choose **Mor
 - Result notification (with optional sound), confirmation prompt, log file (`clean.log`), always on top, start in the tray
 - Global hotkey (Ctrl+F1 to F12), middle-click to clean, start with Windows, single-instance protection
 - Updates: checks GitHub releases at start and every 24 hours (optional, under General), asks before installing, then downloads the new `memreduct-rs.exe`, swaps it in and restarts. Declining remembers that version; **Check for updates** on the About page always asks
+- Languages: English, 简体中文, 繁體中文 and Français. It follows the Windows display language by default; change it under General, Language
 - Command line: `-clean`, `-clean:full`, `-minimized`, `-help`
 - Settings saved to `%APPDATA%\memreduct-rs\settings.txt`
 

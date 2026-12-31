@@ -4,6 +4,9 @@
 // so the idle footprint stays tiny. Numbers and rules come from app/MECHANICS.md.
 // ponytail: tray icon transparency/antialiasing options from the original are not implemented; tooltip refreshes only when the % changes.
 
+mod lang;
+use lang::{f, tr};
+
 use std::{
     ffi::c_void,
     fs,
@@ -230,7 +233,6 @@ extern "system" {
 const VK_MBUTTON: i32 = 0x04;
 const WM_APP_TRAY: u32 = 0x8001;
 const WM_APP_UPDATE: u32 = 0x8002;
-const ADMIN_MSG: &str = "Required administrator privileges. Please run the program as administrator.";
 const CLASS: &str = "MemoryCleanerWnd";
 
 fn w(s: &str) -> Vec<u16> {
@@ -289,9 +291,9 @@ fn usage() -> [(&'static str, u64, u64); 3] {
     let (total, ptotal) = (m.total_phys.max(1), m.total_page.max(1));
     let sys = (perf.system_cache as u64).saturating_mul(perf.page_size as u64).min(total);
     [
-        ("Physical memory", total.saturating_sub(m.avail_phys), total),
-        ("Page file", ptotal.saturating_sub(m.avail_page), ptotal),
-        ("System cache", sys, total),
+        (tr("Physical memory"), total.saturating_sub(m.avail_phys), total),
+        (tr("Page file"), ptotal.saturating_sub(m.avail_page), ptotal),
+        (tr("System cache"), sys, total),
     ]
 }
 
@@ -348,26 +350,17 @@ fn flush_volumes() {
 }
 
 // Region bits are the original's REDUCT_* values (1 << index into this list).
-const REGIONS: [&str; 8] = [
-    "Working set",
-    "System file cache",
-    "Standby list (priority 0)",
-    "Standby list",
-    "Modified page list",
-    "Combine memory lists",
-    "Registry cache",
-    "Modified file cache",
-];
+const REGIONS: [&str; 8] = ["Working set", "System file cache", "Standby list (priority 0)", "Standby list", "Modified page list", "Combine memory lists", "Registry cache", "Modified file cache"];
 const MASK_FREEZES: u32 = 0b0001_1000; // standby + modified lists
 
 fn region_names(mask: u32) -> String {
-    (0..8).filter(|i| mask & 1 << i != 0).map(|i| REGIONS[i]).collect::<Vec<_>>().join(", ")
+    (0..8).filter(|i| mask & 1 << i != 0).map(|i| tr(REGIONS[i])).collect::<Vec<_>>().join(", ")
 }
 
 // Runs the selected regions in the original's order. Ok = names of regions Windows refused (e.g. unsupported on this version).
 fn clean(mask: u32) -> Result<Vec<&'static str>, String> {
     if unsafe { IsUserAnAdmin() } == 0 {
-        return Err(ADMIN_MSG.into());
+        return Err(tr("Required administrator privileges. Please run the program as administrator.").into());
     }
     enable_privilege("SeProfileSingleProcessPrivilege");
     enable_privilege("SeIncreaseQuotaPrivilege");
@@ -435,15 +428,17 @@ const N_THR: usize = 1;
 const N_WARN: usize = 2;
 const N_DANGER: usize = 3;
 const N_HK: usize = 4;
-const NN: usize = 5;
-const NNAMES: [&str; NN] = ["interval", "threshold", "warn", "danger", "hotkey_fn"];
-const NDEFAULT: [u32; NN] = [30, 90, 70, 90, 0];
+const N_LANG: usize = 5; // 0 = follow Windows, 1.. = lang::NAMES
+const NN: usize = 6;
+const NNAMES: [&str; NN] = ["interval", "threshold", "warn", "danger", "hotkey_fn", "lang"];
+const NDEFAULT: [u32; NN] = [30, 90, 70, 90, 0, 0];
 const STEPS: [&[u32]; NN] = [
     &[1, 5, 10, 15, 30, 60, 120, 360, 1440],
     &[50, 60, 70, 80, 85, 90, 95],
     &[50, 60, 65, 70, 75, 80],
     &[80, 85, 90, 95, 98],
     &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+    &[0, 1, 2, 3, 4],
 ];
 
 #[derive(Clone, PartialEq)]
@@ -597,16 +592,16 @@ static FOUND: Mutex<(String, String)> = Mutex::new((String::new(), String::new()
 fn check_job() -> (usize, String) {
     let body = match http_get(&format!("https://api.github.com/repos/{REPO}/releases/latest")) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(404) => return (0, "No releases published yet".into()),
-        Err(_) => return (2, "Update check failed (no connection?)".into()),
+        Err(404) => return (0, tr("No releases published yet").into()),
+        Err(_) => return (2, tr("Update check failed (no connection?)").into()),
     };
     let cur = env!("CARGO_PKG_VERSION");
-    let Some(tag) = json_strs(&body, "tag_name").first().copied() else { return (2, "Unexpected reply from GitHub".into()) };
+    let Some(tag) = json_strs(&body, "tag_name").first().copied() else { return (2, tr("Unexpected reply from GitHub").into()) };
     if !newer(tag, cur) {
-        return (0, format!("Up to date (v{cur})"));
+        return (0, f(tr("Up to date (v{0})"), &[cur]));
     }
     let Some(url) = json_strs(&body, "browser_download_url").into_iter().find(|u| u.ends_with("/memreduct-rs.exe")) else {
-        return (2, format!("{tag} has no memreduct-rs.exe attached"));
+        return (2, f(tr("{0} has no memreduct-rs.exe attached"), &[tag]));
     };
     *FOUND.lock().unwrap() = (tag.to_string(), url.to_string());
     (3, tag.to_string())
@@ -614,11 +609,11 @@ fn check_job() -> (usize, String) {
 
 fn install_job() -> (usize, String) {
     let (tag, url) = FOUND.lock().unwrap().clone();
-    let Ok(bytes) = http_get(&url) else { return (2, "Download failed".into()) };
+    let Ok(bytes) = http_get(&url) else { return (2, tr("Download failed").into()) };
     if bytes.len() < 100_000 || !bytes.starts_with(b"MZ") {
-        return (2, "Downloaded file is not a valid program".into());
+        return (2, tr("Downloaded file is not a valid program").into());
     }
-    let Ok(exe) = std::env::current_exe() else { return (2, "Cannot locate the running program".into()) };
+    let Ok(exe) = std::env::current_exe() else { return (2, tr("Cannot locate the running program").into()) };
     let (new, old) = (exe.with_extension("exe.new"), exe.with_extension("exe.old"));
     // A running exe can be renamed but not overwritten: move it aside, put the new one in its place.
     let _ = fs::remove_file(&old);
@@ -630,7 +625,7 @@ fn install_job() -> (usize, String) {
         ok
     };
     let _ = fs::remove_file(&new);
-    if done { (1, format!("Updated to {tag}")) } else { (2, "Could not replace the program file".into()) }
+    if done { (1, f(tr("Updated to {0}"), &[&tag])) } else { (2, tr("Could not replace the program file").into()) }
 }
 
 // Runs a job on a thread and posts its result to the tray window. `upd_busy` stays set until the whole check/ask/install cycle ends.
@@ -652,7 +647,7 @@ fn start_update(manual: bool) {
     s.upd_busy = true;
     s.upd_manual = manual;
     s.last_upd = Some(Instant::now());
-    s.upd_status = "Checking for updates…".into();
+    s.upd_status = tr("Checking for updates…").into();
     spawn_job(check_job);
 }
 
@@ -663,16 +658,16 @@ fn update_result(code: usize, msg: String) {
     if code == 3 {
         if !s.upd_manual && s.s.skip == msg {
             s.upd_busy = false;
-            s.upd_status = format!("Update {msg} is available (skipped)");
+            s.upd_status = f(tr("Update {0} is available (skipped)"), &[&msg]);
         } else {
-            let q = w(&format!("Version {msg} is available (you have v{}).\n\nUpdate now? The program will restart.", env!("CARGO_PKG_VERSION")));
+            let q = w(&f(tr("Version {0} is available (you have v{1}).\n\nUpdate now? The program will restart."), &[&msg, env!("CARGO_PKG_VERSION")]));
             // MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST: shown even when only the tray icon is visible
             if unsafe { MessageBoxW(0, q.as_ptr(), w("Memory Cleaner").as_ptr(), 0x24 | 0x1_0000 | 0x4_0000) } == 6 {
-                s.upd_status = "Downloading the update…".into();
+                s.upd_status = tr("Downloading the update…").into();
                 spawn_job(install_job);
             } else {
                 s.upd_busy = false;
-                s.upd_status = format!("Update {msg} is available; not installed");
+                s.upd_status = f(tr("Update {0} is available; not installed"), &[&msg]);
                 if !s.upd_manual {
                     s.s.skip = msg;
                     save_settings(&s.s);
@@ -805,7 +800,7 @@ fn tray(op: u32, p: [u32; 3]) {
     nd.flags = 7;
     nd.cb_msg = WM_APP_TRAY;
     nd.icon = icon;
-    put(&mut nd.tip, &format!("Physical memory: {}%\nPage file: {}%\nSystem cache: {}%", p[0], p[1], p[2]));
+    put(&mut nd.tip, &f(tr("Physical memory: {0}%\nPage file: {1}%\nSystem cache: {2}%"), &[&p[0].to_string(), &p[1].to_string(), &p[2].to_string()]));
     unsafe { Shell_NotifyIconW(op, &mut nd) };
     if s.icon != 0 {
         unsafe { DestroyIcon(s.icon) };
@@ -891,8 +886,8 @@ fn run_clean(mut m: u32, src: &str) {
     s.last_clean = Instant::now();
     s.status_err = res.is_err();
     s.status = match &res {
-        Ok(failed) if failed.is_empty() => format!("Memory was released: {} freed", size_text(freed)),
-        Ok(failed) => format!("{} freed; not supported here: {}", size_text(freed), failed.join(", ")),
+        Ok(failed) if failed.is_empty() => f(tr("Memory was released: {0} freed"), &[&size_text(freed)]),
+        Ok(failed) => f(tr("{0} freed; not supported here: {1}"), &[&size_text(freed), &failed.iter().map(|r| tr(r)).collect::<Vec<_>>().join(", ")]),
         Err(e) => e.clone(),
     };
     if res.is_ok() {
@@ -913,13 +908,13 @@ fn manual_clean(owner: isize) {
     let s = st();
     let m = mask(&s.s);
     if m == 0 {
-        s.status = "Select at least one region first".into();
+        s.status = tr("Select at least one region first").into();
         s.status_err = true;
         unsafe { InvalidateRect(s.main, null(), 0) };
         return;
     }
     if s.s.b[B_CONFIRM] {
-        let q = w(&format!("Clean these memory regions?\n\n{}", region_names(m).replace(", ", "\n")));
+        let q = w(&f(tr("Clean these memory regions?\n\n{0}"), &[&region_names(m).replace(", ", "\n")]));
         if unsafe { MessageBoxW(owner, q.as_ptr(), w("Memory Cleaner").as_ptr(), 0x24) } != 6 {
             return;
         }
@@ -1010,49 +1005,57 @@ const ID_N: usize = 32;
 const ID_CLEAN: usize = 64;
 const ID_UPD: usize = 65;
 const ID_NAV: usize = 100;
-const PAGES: [&str; 6] = ["Dashboard", "Regions", "Auto clean", "Tray icon", "General", "About"];
+pub const PAGES: [&str; 6] = ["Dashboard", "Regions", "Auto clean", "Tray icon", "General", "About"];
 const PAGE_ROWS: [&[usize]; 6] = [
     &[ID_CLEAN],
     &[0, 1, 7, 4, 3, 2, 6, 5],
     &[B_ATHRESH, ID_N + N_THR, B_ATIMER, ID_N + N_INT, B_ASTB],
     &[B_TRAYBG, ID_N + N_WARN, ID_N + N_DANGER],
-    &[B_AUTOSTART, B_AUTOUPD, B_MIN, B_TOP, B_CONFIRM, B_BALLOON, B_SOUND, B_LOG, B_MID, B_HOTKEY, ID_N + N_HK],
+    &[B_AUTOSTART, B_AUTOUPD, B_MIN, B_TOP, B_CONFIRM, B_BALLOON, B_SOUND, B_LOG, B_MID, B_HOTKEY, ID_N + N_HK, ID_N + N_LANG],
     &[ID_UPD],
 ];
 const X0: i32 = 156; // content area, 96-dpi units
 const X1: i32 = 524;
 
-fn label(id: usize) -> &'static str {
+// Region rows; the two that can freeze the system carry a * explained under the list.
+fn region_label(i: usize) -> String {
+    let t = tr(REGIONS[i]);
+    if matches!(i, 3 | 4) { format!("{t} *") } else { t.to_string() }
+}
+
+fn label(id: usize) -> String {
     match id {
-        0..=7 => ["Working set", "System file cache", "Standby list (priority 0)", "Standby list *", "Modified page list *", "Combine memory lists", "Registry cache", "Modified file cache"][id],
-        B_ATHRESH => "Clean when memory use reaches",
-        B_ATIMER => "Clean on a timer",
-        B_ASTB => "Also clean standby/modified lists",
-        B_BALLOON => "Show result notification",
-        B_SOUND => "Notification sound",
-        B_LOG => "Log results to clean.log",
-        B_CONFIRM => "Ask before cleaning",
-        B_TOP => "Always on top",
-        B_MIN => "Start in the tray",
-        B_HOTKEY => "Global hotkey",
-        B_MID => "Middle mouse button cleans",
-        B_TRAYBG => "Colour the icon by memory level",
-        B_AUTOSTART => "Start with Windows",
-        B_AUTOUPD => "Check for updates automatically",
-        x if x == ID_N + N_INT => "Timer interval",
-        x if x == ID_N + N_THR => "Threshold",
-        x if x == ID_N + N_WARN => "Warning level",
-        x if x == ID_N + N_DANGER => "Danger level",
-        x if x == ID_N + N_HK => "Hotkey",
-        _ => "",
+        0..=7 => region_label(id),
+        B_ATHRESH => tr("Clean when memory use reaches").into(),
+        B_ATIMER => tr("Clean on a timer").into(),
+        B_ASTB => tr("Also clean standby/modified lists").into(),
+        B_BALLOON => tr("Show result notification").into(),
+        B_SOUND => tr("Notification sound").into(),
+        B_LOG => tr("Log results to clean.log").into(),
+        B_CONFIRM => tr("Ask before cleaning").into(),
+        B_TOP => tr("Always on top").into(),
+        B_MIN => tr("Start in the tray").into(),
+        B_HOTKEY => tr("Global hotkey").into(),
+        B_MID => tr("Middle mouse button cleans").into(),
+        B_TRAYBG => tr("Colour the icon by memory level").into(),
+        B_AUTOSTART => tr("Start with Windows").into(),
+        B_AUTOUPD => tr("Check for updates automatically").into(),
+        x if x == ID_N + N_INT => tr("Timer interval").into(),
+        x if x == ID_N + N_THR => tr("Threshold").into(),
+        x if x == ID_N + N_WARN => tr("Warning level").into(),
+        x if x == ID_N + N_DANGER => tr("Danger level").into(),
+        x if x == ID_N + N_HK => tr("Hotkey").into(),
+        x if x == ID_N + N_LANG => tr("Language").into(),
+        _ => String::new(),
     }
 }
 
 fn value_text(s: &Settings, id: usize) -> String {
     let v = s.n[id - ID_N];
     match id - ID_N {
-        N_INT => if v >= 60 { format!("{} h", v / 60) } else { format!("{v} min") },
+        N_INT => if v >= 60 { f(tr("{0} h"), &[&(v / 60).to_string()]) } else { f(tr("{0} min"), &[&v.to_string()]) },
         N_HK => format!("Ctrl+F{}", v + 1),
+        N_LANG => if v == 0 { tr("Auto").into() } else { lang::NAMES[v as usize].into() },
         _ => format!("{v}%"),
     }
 }
@@ -1236,7 +1239,7 @@ fn paint(hwnd: isize) {
         // Sidebar.
         txt(dc, bold, C_TEXT, 20, 18, 136, 40, 0, "Memory Cleaner");
         txt(dc, small, C_MUTED, 20, 38, 136, 56, 0, concat!("v", env!("CARGO_PKG_VERSION")));
-        for (i, name) in PAGES.iter().enumerate() {
+        for (i, name) in PAGES.iter().map(|p| tr(p)).enumerate() {
             let (x0, x1, y, h) = rect_of(s.page, ID_NAV + i);
             let sel = i == s.page;
             if sel || s.hover == ID_NAV + i {
@@ -1252,7 +1255,7 @@ fn paint(hwnd: isize) {
         // Page.
         let page = s.page;
         if page != 0 {
-            txt(dc, title, C_TEXT, X0, 10, X1, 46, 0, PAGES[page]);
+            txt(dc, title, C_TEXT, X0, 10, X1, 46, 0, tr(PAGES[page]));
         }
         let note = |y: i32, t: &str| txt(dc, small, C_MUTED, X0 + 4, y, X1, y + 18, 0, t);
         match page {
@@ -1269,23 +1272,23 @@ fn paint(hwnd: isize) {
                     if fw > 0 {
                         rrect(dc, X0 + 14, y + 36, X0 + 14 + fw, y + 44, 4, col, None);
                     }
-                    txt(dc, small, C_MUTED, X0 + 14, y + 50, X1 - 14, y + 68, 0, &format!("Used {:.1} GB   ·   Free {:.1} GB   ·   Total {:.1} GB", gb(*used), gb(total - used), gb(*total)));
+                    txt(dc, small, C_MUTED, X0 + 14, y + 50, X1 - 14, y + 68, 0, &f(tr("Used {0} GB   ·   Free {1} GB   ·   Total {2} GB"), &[&format!("{:.1}", gb(*used)), &format!("{:.1}", gb(total - used)), &format!("{:.1}", gb(*total))]));
                 }
                 let (x0, x1, y, h) = rect_of(0, ID_CLEAN);
                 let fill = if s.hover == ID_CLEAN { mix(accent, 60) } else { accent };
                 rrect(dc, x0, y, x1, y + h, 10, fill, None);
-                txt(dc, bold, on(fill), x0, y, x1, y + h, 1, "Clean memory");
+                txt(dc, bold, on(fill), x0, y, x1, y + h, 1, tr("Clean memory"));
                 if !s.status.is_empty() {
                     txt(dc, small, if s.status_err { rgb(255, 130, 130) } else { rgb(130, 224, 150) }, X0 + 4, 324, X1, 346, 0, &s.status);
                 }
             }
-            1 => note(332, "* May freeze the system briefly; auto clean skips these."),
+            1 => note(332, tr("* May freeze the system briefly; auto clean skips these.")),
             2 => {
-                note(232, "Threshold clean waits 30 seconds between runs.");
-                note(250, "The timer counts from the last clean of any kind.");
+                note(232, tr("Threshold clean waits 30 seconds between runs."));
+                note(250, tr("The timer counts from the last clean of any kind."));
             }
             3 => {
-                for (i, (name, p)) in [("Normal", 42), ("Warning", s.s.n[N_WARN]), ("Danger", s.s.n[N_DANGER])].into_iter().enumerate() {
+                for (i, (name, p)) in [(tr("Normal"), 42), (tr("Warning"), s.s.n[N_WARN]), (tr("Danger"), s.s.n[N_DANGER])].into_iter().enumerate() {
                     let x = X0 + i as i32 * 124;
                     let col = level_color(&s.s, p);
                     rrect(dc, x, 176, x + 120, 236, 10, C_CARD, Some(C_EDGE));
@@ -1293,19 +1296,19 @@ fn paint(hwnd: isize) {
                     txt(dc, bold, rgb(255, 255, 255), x + 10, 186, x + 50, 226, 1, &format!("{p}"));
                     txt(dc, small, C_MUTED, x + 56, 186, x + 118, 226, 0, name);
                 }
-                note(244, "Shows physical memory in use. Hover for page file and cache.");
+                note(244, tr("Shows physical memory in use. Hover for page file and cache."));
             }
             5 => {
                 let lines = [
                     ("Memory Cleaner", true),
-                    ("A Rust rebuild of Mem Reduct by Henry++.", false),
+                    (tr("A Rust rebuild of Mem Reduct by Henry++."), false),
                     ("github.com/RocGod/memreduct-rs", false),
                     ("", false),
-                    ("Command line", true),
-                    ("-clean        clean the saved regions", false),
-                    ("-clean:full   clean every region", false),
-                    ("-minimized    start in the tray", false),
-                    ("-help         show this list", false),
+                    (tr("Command line"), true),
+                    (tr("-clean        clean the saved regions"), false),
+                    (tr("-clean:full   clean every region"), false),
+                    (tr("-minimized    start in the tray"), false),
+                    (tr("-help         show this list"), false),
                 ];
                 for (i, (t, b)) in lines.iter().enumerate() {
                     txt(dc, if *b { bold } else { reg }, if *b { C_TEXT } else { C_MUTED }, X0 + 4, 56 + i as i32 * 24, X1, 78 + i as i32 * 24, 0, t);
@@ -1313,7 +1316,7 @@ fn paint(hwnd: isize) {
                 let (x0, x1, y, h) = rect_of(5, ID_UPD);
                 let fill = if s.hover == ID_UPD { mix(accent, 60) } else { accent };
                 rrect(dc, x0, y, x1, y + h, 10, fill, None);
-                txt(dc, bold, on(fill), x0, y, x1, y + h, 1, "Check for updates");
+                txt(dc, bold, on(fill), x0, y, x1, y + h, 1, tr("Check for updates"));
                 txt(dc, small, C_MUTED, X0 + 4, y + h + 6, X1, y + h + 28, 0, &s.upd_status);
             }
             _ => {}
@@ -1321,7 +1324,7 @@ fn paint(hwnd: isize) {
         for &id in PAGE_ROWS[page].iter().filter(|&&id| id != ID_CLEAN && id != ID_UPD) {
             let (x0, x1, y, h) = rect_of(page, id);
             rrect(dc, x0, y, x1, y + h, 8, if s.hover == id { C_HOVER } else { C_CARD }, Some(C_EDGE));
-            txt(dc, reg, C_TEXT, x0 + 14, y, x1 - 130, y + h, 0, label(id));
+            txt(dc, reg, C_TEXT, x0 + 14, y, x1 - 130, y + h, 0, &label(id));
             if id >= ID_N {
                 txt(dc, bold, accent, x1 - 130, y, x1 - 14, y + h, 2, &value_text(&s.s, id));
             } else {
@@ -1376,14 +1379,15 @@ fn click(id: usize, hwnd: isize) {
             let had = s.s.b[B_STB] || s.s.b[B_MOD] || s.s.b[B_ASTB];
             s.s.b[id] = on;
             if on && !had && matches!(id, B_STB | B_MOD | B_ASTB) {
-                let ask = w("Cleaning the standby and modified lists can freeze the computer for about a minute. Keep it on?");
-                if unsafe { MessageBoxW(hwnd, ask.as_ptr(), w("Standby list").as_ptr(), 0x34) } != 6 {
+                let ask = w(tr("Cleaning the standby and modified lists can freeze the computer for about a minute. Keep it on?"));
+                if unsafe { MessageBoxW(hwnd, ask.as_ptr(), w(tr("Standby list")).as_ptr(), 0x34) } != 6 {
                     s.s.b[id] = false;
                 }
             }
         }
     }
     save_settings(&s.s);
+    lang::set(s.s.n[N_LANG]);
     tray_dirty();
     apply_hotkey();
     apply_top();
@@ -1404,7 +1408,7 @@ fn show_main() {
         }
         gdip_start();
         let style = 0x00C0_0000 | 0x8_0000 | 0x2_0000; // caption, system menu, minimize button
-        let mut rc = Rect { l: 0, t: 0, r: d(540), b: d(440) };
+        let mut rc = Rect { l: 0, t: 0, r: d(540), b: d(478) };
         AdjustWindowRect(&mut rc, style, 0);
         let hw = CreateWindowExW(0, w(CLASS).as_ptr(), w("Memory Cleaner").as_ptr(), style, 0x8000_0000u32 as i32, 0x8000_0000u32 as i32, rc.r - rc.l, rc.b - rc.t, 0, 0, GetModuleHandleW(null()), null());
         s.main = hw;
@@ -1437,7 +1441,7 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wp: usize, lp: isize) -
                 }
                 0x205 => {
                     let menu = CreatePopupMenu();
-                    for (id, t) in [(101, "Show"), (102, "Clean memory"), (104, "Start with Windows"), (103, "Exit")] {
+                    for (id, t) in [(101, tr("Show")), (102, tr("Clean memory")), (104, tr("Start with Windows")), (103, tr("Exit"))] {
                         AppendMenuW(menu, if id == 104 && autostart_on() { 8 } else { 0 }, id, w(t).as_ptr()); // 8 = MF_CHECKED
                     }
                     let mut p = Point { x: 0, y: 0 };
@@ -1526,7 +1530,8 @@ fn main() {
     let has = |f: &str| args.iter().any(|a| a == f);
 
     if has("-help") || has("-?") || has("/?") {
-        let t = w("Memory Cleaner\n\n-clean\tclean the saved regions\n-clean:full\tclean every region\n-minimized\tstart in the tray\n-help\tshow this list");
+        lang::set(load_settings().n[N_LANG]);
+        let t = w(tr("Memory Cleaner\n\n-clean\tclean the saved regions\n-clean:full\tclean every region\n-minimized\tstart in the tray\n-help\tshow this list"));
         unsafe { MessageBoxW(0, t.as_ptr(), w("Memory Cleaner").as_ptr(), 0x40) };
         return;
     }
@@ -1536,10 +1541,11 @@ fn main() {
             return;
         }
         let s = load_settings();
+        lang::set(s.n[N_LANG]);
         let m = if has("-clean:full") { 0xFF } else { mask(&s) };
         let out = match clean(m) {
-            Ok(f) if f.is_empty() => "ok".to_string(),
-            Ok(f) => format!("not supported here: {}", f.join(", ")),
+            Ok(list) if list.is_empty() => "ok".to_string(),
+            Ok(list) => format!("not supported here: {}", list.join(", ")),
             Err(e) => e,
         };
         if s.b[B_LOG] {
@@ -1586,8 +1592,10 @@ fn main() {
         let (r, g, b) = (col >> 16 & 255, col >> 8 & 255, col & 255);
         // Windows accent colour, lightened for a dark UI; a neutral (grey) accent falls back to purple.
         let accent = if r.max(g).max(b) - r.min(g).min(b) < 40 { rgb(157, 123, 255) } else { mix(rgb(r, g, b), 70) };
+        let settings = load_settings();
+        lang::set(settings.n[N_LANG]);
         ST = Some(State {
-            s: load_settings(),
+            s: settings,
             status: String::new(),
             status_err: false,
             last_clean: Instant::now(),
@@ -1661,6 +1669,6 @@ mod tests {
     #[test]
     fn default_regions_match_the_original() {
         assert_eq!(mask(&Settings::default()), 0xE7);
-        assert_eq!(region_names(MASK_FREEZES), "Standby list, Modified page list");
+        assert_eq!(region_names(MASK_FREEZES).split(", ").count(), 2); // text depends on the language, which other tests change
     }
 }
