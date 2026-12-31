@@ -838,6 +838,8 @@ struct State {
     accent: u32,
     upd_busy: bool,
     upd_manual: bool,
+    open: Option<usize>, // number row whose dropdown is showing
+    dd_hover: usize,
     upd_status: String,
     last_upd: Option<Instant>,
 }
@@ -987,6 +989,9 @@ const C_CARD: u32 = rgb(38, 40, 62);
 const C_HOVER: u32 = rgb(52, 55, 84);
 const C_TRACK: u32 = rgb(70, 72, 100);
 const C_EDGE: u32 = rgb(66, 70, 104);
+const C_DD: u32 = rgb(30, 32, 52);
+const C_DD_EDGE: u32 = rgb(74, 78, 120);
+const C_DD_HOT: u32 = rgb(44, 47, 76);
 const C_TEXT: u32 = rgb(238, 238, 244);
 const C_MUTED: u32 = rgb(160, 160, 176);
 
@@ -1050,14 +1055,39 @@ fn label(id: usize) -> String {
     }
 }
 
-fn value_text(s: &Settings, id: usize) -> String {
-    let v = s.n[id - ID_N];
-    match id - ID_N {
+// Text of one value of a number setting (also used for the choices in its dropdown).
+fn value_label(i: usize, v: u32) -> String {
+    match i {
         N_INT => if v >= 60 { f(tr("{0} h"), &[&(v / 60).to_string()]) } else { f(tr("{0} min"), &[&v.to_string()]) },
         N_HK => format!("Ctrl+F{}", v + 1),
         N_LANG => if v == 0 { tr("Auto").into() } else { lang::NAMES[v as usize].into() },
         _ => format!("{v}%"),
     }
+}
+
+fn value_text(s: &Settings, id: usize) -> String {
+    value_label(id - ID_N, s.n[id - ID_N])
+}
+
+// Dropdown geometry (layout units): list under its row, or above it when it would run past the window bottom.
+const DD_W: i32 = 190;
+const DD_ITEM: i32 = 28;
+const WIN_H: i32 = 478;
+
+fn dd_rect(page: usize, id: usize) -> (i32, i32, i32, i32) {
+    let (_, x1, y, h) = rect_of(page, id);
+    let total = STEPS[id - ID_N].len() as i32 * DD_ITEM + 10;
+    let top = if y + h + 4 + total > WIN_H - 6 { (y - 4 - total).max(6) } else { y + h + 4 };
+    (x1 - DD_W, x1, top, top + total)
+}
+
+// Which choice (index into STEPS) is at the point, if the list is open.
+fn dd_item_at(x: i32, y: i32) -> Option<usize> {
+    let s = st();
+    let id = s.open?;
+    let (l, r, t, b) = dd_rect(s.page, id);
+    let (x, y) = (x as f32 / s.sc, y as f32 / s.sc);
+    ((l as f32..r as f32).contains(&x) && (y >= (t + 5) as f32 && y < (b - 5) as f32)).then(|| ((y as i32 - t - 5) / DD_ITEM) as usize)
 }
 
 fn checked(s: &Settings, id: usize) -> bool {
@@ -1326,12 +1356,31 @@ fn paint(hwnd: isize) {
             rrect(dc, x0, y, x1, y + h, 8, if s.hover == id { C_HOVER } else { C_CARD }, Some(C_EDGE));
             txt(dc, reg, C_TEXT, x0 + 14, y, x1 - 130, y + h, 0, &label(id));
             if id >= ID_N {
-                txt(dc, bold, accent, x1 - 130, y, x1 - 14, y + h, 2, &value_text(&s.s, id));
+                txt(dc, bold, accent, x1 - 130, y, x1 - 28, y + h, 2, &value_text(&s.s, id));
+                txt(dc, small, C_MUTED, x1 - 28, y, x1 - 10, y + h, 1, if s.open == Some(id) { "▴" } else { "▾" });
             } else {
                 let on = checked(&s.s, id);
                 rrect(dc, x1 - 50, y + 7, x1 - 14, y + 23, 8, if on { accent } else { C_TRACK }, None);
                 let kx = if on { x1 - 28 } else { x1 - 48 };
                 circle(dc, kx, y + 9, kx + 12, y + 21, rgb(255, 255, 255));
+            }
+        }
+
+        // Open dropdown, drawn last so it covers the rows below it.
+        if let Some(id) = s.open {
+            let (l, r, t, b) = dd_rect(page, id);
+            let i = id - ID_N;
+            rrect(dc, l, t, r, b, 10, C_DD, Some(C_DD_EDGE));
+            for (k, &v) in STEPS[i].iter().enumerate() {
+                let y = t + 5 + k as i32 * DD_ITEM;
+                let cur = v == s.s.n[i];
+                if cur || s.dd_hover == k {
+                    rrect(dc, l + 5, y, r - 5, y + DD_ITEM, 6, if cur { C_HOVER } else { C_DD_HOT }, None);
+                }
+                txt(dc, if cur { bold } else { reg }, C_TEXT, l + 15, y, r - 36, y + DD_ITEM, 0, &value_label(i, v));
+                if cur {
+                    txt(dc, bold, accent, r - 34, y, r - 14, y + DD_ITEM, 1, "✓");
+                }
             }
         }
 
@@ -1354,6 +1403,32 @@ fn hit(lp: isize) -> usize {
         .unwrap_or(0)
 }
 
+// Left click while a dropdown is open: pick the item under the cursor, or just close the list.
+fn click_open(lp: isize, hwnd: isize) {
+    let s = st();
+    let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+    if let (Some(id), Some(k)) = (s.open, dd_item_at(x, y)) {
+        s.s.n[id - ID_N] = STEPS[id - ID_N][k];
+        s.open = None;
+        s.dd_hover = usize::MAX;
+        apply_settings(hwnd);
+        return;
+    }
+    s.open = None;
+    s.dd_hover = usize::MAX;
+    unsafe { InvalidateRect(hwnd, null(), 0) };
+}
+
+fn apply_settings(hwnd: isize) {
+    let s = st();
+    save_settings(&s.s);
+    lang::set(s.s.n[N_LANG]);
+    tray_dirty();
+    apply_hotkey();
+    apply_top();
+    unsafe { InvalidateRect(hwnd, null(), 0) };
+}
+
 fn click(id: usize, hwnd: isize) {
     let s = st();
     match id {
@@ -1365,14 +1440,17 @@ fn click(id: usize, hwnd: isize) {
         }
         ID_NAV.. => {
             s.page = id - ID_NAV;
+            s.open = None;
             s.hover = 0;
             unsafe { InvalidateRect(hwnd, null(), 0) };
             return;
         }
         B_AUTOSTART => set_autostart(!autostart_on()),
         ID_N.. => {
-            let (i, steps) = (id - ID_N, STEPS[id - ID_N]);
-            s.s.n[i] = *steps.iter().find(|&&v| v > s.s.n[i]).unwrap_or(&steps[0]);
+            s.open = Some(id); // choose from a list instead of cycling
+            s.dd_hover = usize::MAX;
+            unsafe { InvalidateRect(hwnd, null(), 0) };
+            return;
         }
         _ => {
             let on = !s.s.b[id];
@@ -1386,12 +1464,7 @@ fn click(id: usize, hwnd: isize) {
             }
         }
     }
-    save_settings(&s.s);
-    lang::set(s.s.n[N_LANG]);
-    tray_dirty();
-    apply_hotkey();
-    apply_top();
-    unsafe { InvalidateRect(hwnd, null(), 0) };
+    apply_settings(hwnd);
 }
 
 fn font(px: i32, weight: i32) -> isize {
@@ -1474,6 +1547,18 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wp: usize, lp: isize) -
         0x113 => {
             InvalidateRect(hwnd, null(), 0);
         }
+        0x200 if s.open.is_some() => {
+            // WM_MOUSEMOVE with a list open: highlight the item under the cursor
+            let k = dd_item_at(lp as i16 as i32, (lp >> 16) as i16 as i32).unwrap_or(usize::MAX);
+            if k != s.dd_hover {
+                s.dd_hover = k;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            if !s.tracking {
+                let mut t = TrackMouse { cb: size_of::<TrackMouse>() as u32, flags: 2, hwnd, hover: 0 };
+                s.tracking = TrackMouseEvent(&mut t) != 0;
+            }
+        }
         0x200 => {
             // WM_MOUSEMOVE: hover highlight
             let id = hit(lp);
@@ -1492,11 +1577,24 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wp: usize, lp: isize) -
             s.hover = 0;
             InvalidateRect(hwnd, null(), 0);
         }
-        0x20 if s.hover != 0 && (lp as u32 & 0xFFFF) == 1 => {
+        0x20 if (s.hover != 0 || s.open.is_some()) && (lp as u32 & 0xFFFF) == 1 => {
             SetCursor(LoadCursorW(0, 32649 as *const u16)); // hand over clickable rows
             return 1;
         }
+        0x201 if s.open.is_some() => click_open(lp, hwnd), // WM_LBUTTONDOWN with a list open
         0x201 => click(hit(lp), hwnd), // WM_LBUTTONDOWN
+        0x100 if wp == 0x1B && s.open.is_some() => {
+            // WM_KEYDOWN Esc closes the list
+            s.open = None;
+            InvalidateRect(hwnd, null(), 0);
+        }
+        0x08 | 0x1C if s.open.is_some() => {
+            // WM_ACTIVATE / WM_ACTIVATEAPP lost: close the list
+            if wp == 0 {
+                s.open = None;
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
         2 => {
             // WM_DESTROY: closing just destroys the window; the tray keeps running.
             KillTimer(hwnd, 2);
@@ -1504,6 +1602,7 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wp: usize, lp: isize) -
                 DeleteObject(f);
             }
             s.main = 0;
+            s.open = None;
             s.hover = 0;
             s.tracking = false;
             trim();
@@ -1613,6 +1712,8 @@ fn main() {
             accent,
             upd_busy: false,
             upd_manual: false,
+            open: None,
+            dd_hover: usize::MAX,
             upd_status: String::new(),
             last_upd: None,
         });
@@ -1655,6 +1756,18 @@ mod tests {
         let j = r#"{"tag_name": "v0.3.0","assets":[{"browser_download_url":"https://x/setup.exe"},{"browser_download_url": "https://x/memreduct-rs.exe"}]}"#;
         assert_eq!(json_strs(j, "tag_name"), ["v0.3.0"]);
         assert_eq!(json_strs(j, "browser_download_url").len(), 2);
+    }
+
+    #[test]
+    fn dropdown_stays_inside_the_window() {
+        for page in [2, 3, 4] {
+            for &id in PAGE_ROWS[page].iter().filter(|&&id| id >= ID_N) {
+                let (_, _, t, b) = dd_rect(page, id);
+                assert!(t >= 0 && b <= WIN_H, "page {page} id {id}: {t}..{b}");
+            }
+        }
+        assert!(dd_rect(4, ID_N + N_LANG).2 < rect_of(4, ID_N + N_LANG).2, "last row opens upward");
+        assert!(dd_rect(2, ID_N + N_THR).2 > rect_of(2, ID_N + N_THR).2, "upper rows open downward");
     }
 
     #[test]
